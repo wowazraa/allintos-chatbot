@@ -1,4 +1,4 @@
-# OmniIntent / Allintos — B2B Niyet Yönlendirme (Intent Routing) Altyapısı
+# Allintos Chatbot
 
 Bu doküman, Chatbot B2B Niyet Yönlendirme altyapısının **güncel mimarisini**, kurulum adımlarını ve doğrulanmış skorlarını tek bir kaynakta özetler.
 
@@ -27,7 +27,7 @@ Ağustos 2026 sürümünün regresyon koşusu (`_final_dogrulama.py`; güncel s�
 ## 3. Proje Yapısı
 
 ```
-chatbot_demo/
+allintos-chatbot/
 ├── main.py                 # Uygulama giriş noktası
 ├── app/
 │   ├── api/

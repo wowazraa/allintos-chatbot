@@ -9,7 +9,7 @@ from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 
-_ROOT = Path(__file__).resolve().parents[2]  # chatbot_demo/
+_ROOT = Path(__file__).resolve().parents[2]  # proje koku
 
 
 def _load_dotenv() -> None:
@@ -17,7 +17,7 @@ def _load_dotenv() -> None:
         from dotenv import load_dotenv
     except ImportError:
         return
-    # chatbot_demo/.env öncelikli
+    # .env öncelikli
     env_path = _ROOT / ".env"
     if env_path.is_file():
         load_dotenv(env_path, override=False)
