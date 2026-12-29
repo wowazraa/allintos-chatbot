@@ -1,4 +1,4 @@
-"""PostgreSQL bağlantısı — V2 vector_index için (V1 / db_api'den bağımsız)."""
+"""PostgreSQL bağlantısı — yerel vector_index fallback için."""
 
 from __future__ import annotations
 
@@ -26,9 +26,11 @@ def _load_dotenv() -> None:
 
 
 def get_connection_url() -> str:
-    """DATABASE_URL veya yerel Postgres varsayılanı (5432 / chatbot_db)."""
+    """DATABASE_URL veya POSTGRES_*; yoksa yerel varsayilan."""
     _load_dotenv()
-    url = (os.environ.get("DATABASE_URL") or "").strip()
+    from app.core.config import database_url_from_environment
+
+    url = database_url_from_environment()
     if url:
         return url
     return (

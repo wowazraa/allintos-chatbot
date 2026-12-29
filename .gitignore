@@ -22,7 +22,8 @@ htmlcov/
 tests/
 _final_dogrulama.py
 scratch/
-reports/
+reports/*
+!reports/.gitkeep
 logs/
 backups/
 
@@ -36,6 +37,7 @@ data/raw/chatbot_dataset.*.json
 !data/raw/chatbot_dataset.json
 
 # ── Üretilmiş veri & indeks (scripts/build_index ile oluşur) ─
+data/processed/.dataset_fingerprint
 data/processed/embeddings.npz
 data/processed/index_meta.json
 data/processed/chatbot_dataset_augmented.json
@@ -48,6 +50,7 @@ db/vector_index_dump.sql
 **/_reranker_onnx_cache/
 .huggingface/
 huggingface/
+hf_cache/
 .cache/
 
 # ── Postman / API dokümantasyon araçları ────────────────────

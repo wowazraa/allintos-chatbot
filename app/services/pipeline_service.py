@@ -24,7 +24,7 @@ from typing import Any
 
 import numpy as np
 
-from app.core.chitchat_rules import MSG_OOD_GATE, match_fast_path
+from app.core.chitchat_rules import EN_MSG_OOD_GATE, MSG_OOD_GATE, match_fast_path
 from app.db.vector_store import VectorCandidate
 from app.core.intent_contract import (
     build_top_candidate,
@@ -39,12 +39,82 @@ from app.core.k1_guardrails import (
     check_restricted_domain,
     extract_active_clause,
     match_any_sector,
+    match_strict_sector,
+)
+from app.core.dataset_quality import sohbet_cevap
+from app.core.record_types import (
+    KAYIT_TIPI_KURUMSAL,
+    PG_SECTOR_INFO,
+    SOHBET_INTENT_CODES,
+    infer_kayit_tipi_legacy,
+)
+from app.services.k0_corporate_info import (
+    try_k0_corporate_info,
+    _has_strong_service_signal,
+    _has_definition_pattern,
+    sanitize_corporate_cevap,
+    pick_kurumsal_hit_for_lang,
+    _detect_term_key,
+    _fold,
+    TERM_ONLY_KEYS,
+    _resolve_kaynak_url,
 )
 
 
 def _trace_decision(msg: str) -> None:
     if os.environ.get("V2_PIPELINE_TRACE"):
         print(f"[V2_TRACE] {msg}", file=sys.stderr)
+
+
+# Admin Q&A (contact_request, general_info, …) maps to sector=ood and was
+# discarded even on exact embedding match. Serve the stored answer instead.
+QA_KNOWLEDGE_MIN_SIM = 0.75
+_QA_SKIP_INTENTS = frozenset({"ood", "greeting", "thanks"})
+
+
+def _canned_ood_answer(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return True
+    return t.startswith(MSG_OOD_GATE) or t.startswith(EN_MSG_OOD_GATE)
+
+
+def _ood_gate_msg(lang: str = "tr") -> str:
+    return EN_MSG_OOD_GATE if (lang or "").strip().lower().startswith("en") else MSG_OOD_GATE
+
+
+def _knowledge_qa_hit(hits: list[VectorCandidate], target_lang: str = "tr") -> tuple[VectorCandidate, str, dict[str, Any]] | None:
+    # 1. Pass: Filter by target language first
+    for hit in hits:
+        score = float(hit.score)
+        if score < QA_KNOWLEDGE_MIN_SIM:
+            break
+        meta = hit.record_meta or {}
+        h_lang = (meta.get("lang") or "tr").strip().lower()
+        if not h_lang.startswith(target_lang):
+            continue
+        intent_code = str(meta.get("intent_code") or "").strip().lower()
+        if intent_code in _QA_SKIP_INTENTS:
+            continue
+        cevap = str(meta.get("cevap") or "").strip()
+        if not cevap or _canned_ood_answer(cevap):
+            continue
+        return hit, cevap, meta
+
+    # 2. Pass: Fallback if no matching language found
+    for hit in hits:
+        score = float(hit.score)
+        if score < QA_KNOWLEDGE_MIN_SIM:
+            break
+        meta = hit.record_meta or {}
+        intent_code = str(meta.get("intent_code") or "").strip().lower()
+        if intent_code in _QA_SKIP_INTENTS:
+            continue
+        cevap = str(meta.get("cevap") or "").strip()
+        if not cevap or _canned_ood_answer(cevap):
+            continue
+        return hit, cevap, meta
+    return None
 
 
 INTENT_STRIPPERS = [
@@ -63,6 +133,15 @@ def clean_pure_intent(text: str) -> str:
     for pattern in INTENT_STRIPPERS:
         cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
     return " ".join(cleaned.split())
+
+
+def _is_kurumsal_candidate(h: VectorCandidate) -> bool:
+    meta = h.record_meta or {}
+    kt = meta.get("kayit_tipi") or infer_kayit_tipi_legacy(meta)
+    if kt == KAYIT_TIPI_KURUMSAL:
+        return True
+    sec = (h.sector or "").strip().lower()
+    return sec in (PG_SECTOR_INFO, "info")
 
 
 @dataclass
@@ -196,6 +275,94 @@ class V2IntentPipeline:
             self.store = self._similarity.store
         return self.store
 
+
+
+    def _get_corporate_metadata(self, source_id: str) -> dict[str, str]:
+        """Kurumsal cevap meta verisini doğrudan PostgreSQL'den çeker (DB-first)."""
+        try:
+            from app.db.database import get_db, QaEmbedding, Intent
+            db_session = next(get_db())
+            try:
+                qa_id = int(str(source_id).replace("qa_", "")) if str(source_id).startswith("qa_") else int(source_id)
+                qa = db_session.query(QaEmbedding, Intent).join(Intent, QaEmbedding.intent_id == Intent.id).filter(QaEmbedding.id == qa_id).first()
+                if qa:
+                    qa_obj, intent_obj = qa
+                    return {
+                        "cevap": (qa_obj.answer or "").strip(),
+                        "kaynak_url": (intent_obj.url or "").strip(),
+                    }
+            except Exception:
+                pass
+            finally:
+                db_session.close()
+        except Exception as e:
+            print(f"[Corporate Meta Lookup] DB failed: {e}", flush=True)
+        return {}
+
+
+    def _fetch_kurumsal_hits_hybrid(self, ml_query: str, *, k: int = 50) -> list[VectorCandidate]:
+        """Kurumsal bilgi sorguları için qa_embeddings tablosundan arama yapar."""
+        t = time.perf_counter()
+        retrieve_k = max(50, self.top_k * 10)
+        qvec = self._embed_query(ml_query)
+
+        from app.db.database import get_db, QaEmbedding, Intent
+
+        db_session = next(get_db())
+        try:
+            distance_col = QaEmbedding.embedding.cosine_distance(qvec).label("distance")
+            results = (
+                db_session.query(QaEmbedding, Intent, distance_col)
+                .join(Intent, QaEmbedding.intent_id == Intent.id)
+                .filter(Intent.intent_code == "corporate_info")
+                .order_by(distance_col)
+                .limit(retrieve_k)
+                .all()
+            )
+
+            hits_raw = []
+            for qa, intent, dist in results:
+                class FakeHit:
+                    idx = qa.id
+                    score = max(0.0, 1.0 - float(dist))
+                    text = qa.question
+                    metadata = {
+                        "id": qa.id,
+                        "source_id": f"qa_{qa.id}",
+                        "cevap": qa.answer,
+                        "kaynak_url": intent.url,
+                        "beklenen_sektor": "",
+                        "kayit_tipi": KAYIT_TIPI_KURUMSAL,
+                    }
+                hits_raw.append(FakeHit())
+        except Exception as e:
+            print(f"[PipelineService] DB Query failed: {e}", flush=True)
+            hits_raw = []
+        finally:
+            db_session.close()
+
+        hits = []
+        for h in hits_raw:
+            meta = dict(h.metadata or {})
+            sektor_tr = meta.get("beklenen_sektor") or ""
+            sec = map_sector(str(sektor_tr))
+            sub = map_sub_intent(sec, h.text) if sec != "ood" else "ood.none"
+            score = float(h.score)
+            hits.append(
+                VectorCandidate(
+                    id=int(h.idx),
+                    source_id=str(meta.get("id") or meta.get("source_id") or h.idx),
+                    sector=sec,
+                    sub_intent=sub,
+                    text_content=h.text,
+                    distance=max(0.0, 1.0 - score),
+                    score=score,
+                    record_meta=meta,
+                )
+            )
+
+        return sorted(hits, key=lambda x: x.score, reverse=True)[:k]
+
     def _get_session_state(self, session_id: str | None) -> dict[str, str | None] | None:
         return self._session.get_state(session_id)
 
@@ -210,24 +377,33 @@ class V2IntentPipeline:
 
     def _is_generic_followup(self, query: str) -> bool:
         generic_patterns = [
-            r"fiyat", r"ne kadar", r"kiminle", r"demo", r"kurulum süresi", 
+            r"fiyat", r"ne kadar", r"kiminle", r"demo", r"kurulum\s*süresi",
             r"referans", r"iletişim", r"mail", r"telefon", r"detay", r"başka neler",
-            r"\b(price|cost|quote|pricing|how long|how much|information|list|references)\b"
+            r"fiyatlandırma", r"nerede\s+bulun", r"teknik\s*destek", r"ne\s+kadar\s+sür",
+            r"\b(price|cost|quote|pricing|how long|how much|information|list|references)\b",
         ]
         query_lower = query.lower()
         return any(re.search(pattern, query_lower) for pattern in generic_patterns)
 
+    def _is_standalone_generic(self, query: str) -> bool:
+        """Oturumsuz genel soru — sektor atamadan belirsiz/FB kalmali."""
+        return self._is_generic_followup(query)
+
     def _embed_query(self, query: str) -> np.ndarray:
         return self._similarity.embed_query(query)
 
-    def _fast_path_result(self, query: str, t0: float) -> V2PipelineResult | None:
+    def _fast_path_result(
+        self, query: str, t0: float, lang: str = "tr"
+    ) -> V2PipelineResult | None:
         if not self.enable_fast_path:
             return None
         t = time.perf_counter()
-        hit = self._keyword.match_fast_path(query)
+        hit = self._keyword.match_fast_path(query, lang=lang)
         rule_ms = (time.perf_counter() - t) * 1000
         if hit is None:
             return None
+            
+        # Chitchat fast path returns immediately for greetings/thanks/identity
 
         sector = "ood"
         status = hit.status
@@ -248,10 +424,13 @@ class V2IntentPipeline:
                 "retrieve_ms": 0.0,
             },
             layer="rule",
+            detected_language=lang,
             preprocessed_query=query,
         )
 
-    def _k1_regex_result(self, query: str, t0: float) -> V2PipelineResult | None:
+    def _k1_regex_result(
+        self, query: str, t0: float, lang: str = "tr"
+    ) -> V2PipelineResult | None:
         """Katman 1.5 — sektör regex guardrail. Eşleşirse embedding YOK."""
         if not self.enable_k1_regex:
             return None
@@ -265,7 +444,7 @@ class V2IntentPipeline:
         status = "SUCCESS"
         redirect_url = resolve_redirect_url(sector, sub, status)
         response_message = resolve_response_message(
-            sector, sub, status, redirect_url=redirect_url, lang="tr"
+            sector, sub, status, redirect_url=redirect_url, lang=lang
         )
         return V2PipelineResult(
             query=query,
@@ -293,28 +472,6 @@ class V2IntentPipeline:
         if not self.enable_ood_reject:
             return None
         t = time.perf_counter()
-        
-        # 0. Small talk (Selamlama) Check - OOD'den önce yakala! SADECE saf selamlama ise!
-        small_talk_patterns = [
-            r"^((merhaba|selam|selamlar|merhabalar|günaydın|iyi\s*günler|iyi\s*akşamlar|iyi\s*geceler|nasılsın|naber|hi|hello|hey|sa|as|sea|ase)[\s\.,!\?]*)+$",
-        ]
-        is_small_talk = any(re.search(p, query.strip().lower()) for p in small_talk_patterns)
-        
-        if is_small_talk:
-            return V2PipelineResult(
-                query=query,
-                retrieval=[],
-                sector="belirsiz",
-                sub_intent="small_talk",
-                confidence_score=1.0,
-                status="SUCCESS",
-                latency_ms=(time.perf_counter() - t0) * 1000,
-                response_message="Merhaba! Size nasıl yardımcı olabilirim?",
-                redirect_url="",
-                top_candidates=[],
-                layer="rule",
-                preprocessed_query=query,
-            )
 
         # 1. B2C/Chit-chat reject
         is_ood = check_ood_reject(query)
@@ -368,14 +525,30 @@ class V2IntentPipeline:
             rewritten_query = query
             negated_sectors_normalized = []
 
+        prior_aktif_sektor = aktif_sektor
+        standalone_generic = self._is_standalone_generic(query) and not prior_aktif_sektor
+        routed_query = re.sub(
+            r",?\s*(teşekkürler|tesekkurler|sağ\s*ol(un|unuz)?|sagol(un|unuz)?|thanks|thank\s*you)\s*\.?\s*$",
+            "",
+            query,
+            flags=re.IGNORECASE,
+        ).strip()
+        routed_query = re.sub(
+            r"^(merhaba|selam|selamlar|merhabalar|slm|sa|as|sea|ase|selamunaleykum|selamün\s+aleyküm|selamın\s+aleyküm|selamun\s+aleykum|aleyküm\s+selam|aleykum\s+selam|aleykumselam|aleykümselam|"
+            r"iyi\s+günler|iyi\s+gunler|günaydın|gunaydin|hey|hi|hello)[,\s!]+",
+            "",
+            routed_query,
+            flags=re.IGNORECASE,
+        ).strip() or query
 
-        # K1 Greeting / Salutation Safeguard
-        normalized_g = re.sub(r'[^\w\s]', '', query.strip().lower())
+        # K1 Greeting / Salutation Safeguard — yalnizca saf selamlama (sektor sinyali yoksa)
+        normalized_g = re.sub(r"[^\w\s]", "", query.strip().lower())
         greeting_dict = {
             # Türkçe Selamlamalar
             "gunaydin", "günaydın", "iyi gunler", "iyi günler", "iyi aksamlar", "iyi akşamlar",
-            "selamlar", "selam", "merhaba", "merhabalar", "sa", "as", "sea", "ase",
-            "selamunaleykum", "selamün aleyküm",
+            "selamlar", "selam", "merhaba", "merhabalar", "slm", "sa", "as", "sea", "ase",
+            "selamunaleykum", "selamün aleyküm", "selamın aleyküm", "selamun aleykum", "selamin aleykum",
+            "aleykum selam", "aleyküm selam", "aleykumselam", "aleykümselam",
             "kolay gelsin", "iyi calismalar", "iyi çalışmalar", "musaid misiniz", "müsait misiniz",
             "nasilsin", "nasılsın", "nasilsiniz", "nasılsınız", "naber", "ne haber", "nehaber",
             
@@ -385,43 +558,96 @@ class V2IntentPipeline:
             "howdy", "morning", "afternoon", "evening",
             "how are you", "how are you doing", "how is it going", "hows it going", "whats up", "whatsup"
         }
-        if normalized_g in greeting_dict:
-            from app.core.chitchat_rules import MSG_GREETING
-            is_tr = (
-                normalized_g in {"sa", "as", "sea", "ase"}
-                or any(w in normalized_g for w in [
-                    "günaydın", "günler", "akşamlar", "selam", "merhaba", "gelsin",
-                    "çalışmalar", "müsait", "nasılsın", "nasilsin", "nasılsınız",
-                    "nasilsiniz", "naber", "ne haber", "nehaber",
-                ])
+        greeting_core = re.sub(r"[^\w\s]", "", routed_query.strip().lower())
+        has_sector = (
+            match_strict_sector(query)
+            or match_strict_sector(routed_query)
+            or match_any_sector(query)
+            or match_any_sector(routed_query)
+        )
+        is_greeting = (
+            not has_sector
+            and (
+                normalized_g in greeting_dict
+                or greeting_core in greeting_dict
             )
-            resp_msg = (
-                MSG_GREETING
-                if is_tr else
-                "Hello! How can I help you with your business needs in IT, Education, Entertainment, Healthcare, or Tourism sectors?"
+        )
+        thanks_dict = {
+            "tesekkurler", "teşekkürler", "tesekkur ederim", "teşekkür ederim",
+            "sagol", "sağol", "sag olun", "sağ olun", "sagolun", "sağolun",
+            "eyvallah", "rica ederim", "thanks", "thank you", "thank you so much",
+            "ty", "thx",
+        }
+        is_thanks = (
+            not has_sector
+            and (
+                normalized_g in thanks_dict
+                or greeting_core in thanks_dict
             )
-            return V2PipelineResult(
-                query=query,
-                retrieval=[],
-                sector="ood",
-                sub_intent="ood.none",
-                confidence_score=1.0,
-                status="SUCCESS",
-                layer="rule",
-                latency_ms=(time.perf_counter() - t0) * 1000,
-                detected_language="tr" if is_tr else "en",
-                processed_intent=normalized_g,
-                response_message=resp_msg,
-                preprocessed_query=query,
-            )
+        )
 
-        # Language Detection
-        if force_lang:
-            detected_language = force_lang.lower()
+
+        # Language Detection — sorgudaki TR/EN kelime ve dilbilgisi belirteçleri sayfa dilinden önceliklidir
+        tr_chars = len(re.findall(r"[çğıöşüÇĞİÖŞÜ]", query))
+        words_in_q = set(re.findall(r"\b[a-zA-ZçğıöşüÇĞİÖŞÜ0-9'-]+\b", query.lower()))
+        
+        # İngilizceye özgü ayırt edici sözcükler (Türkçe cümlelerde asla yer almayan zamir, yardımcı fiil, soru ve temel sözcükler)
+        en_markers = {
+            "i", "you", "we", "they", "he", "she", "my", "your", "our", "their", "his", "her",
+            "am", "is", "are", "was", "were", "have", "has", "had", "do", "does", "did",
+            "can", "could", "will", "would", "shall", "should", "the", "an", "a",
+            "what", "where", "when", "why", "how", "who", "which", "whose",
+            "this", "that", "these", "those", "there", "here",
+            "with", "from", "for", "about", "company", "business", "need", "looking", "want",
+            "help", "please", "thanks", "thank", "hello", "hi", "hey", "goodbye", "bye",
+            "software", "hospital", "hotel", "service", "services", "education", "tourism",
+            "healthcare", "health", "entertainment"
+        }
+        
+        # Türkçeye özgü sık kullanılan bağlaç/soru/kalıp sözcükler
+        tr_markers = {
+            "ve", "veya", "ile", "için", "icin", "bir", "bu", "şu", "su", "da", "de",
+            "mi", "mı", "mu", "mü", "nasıl", "nasil", "ne", "neden", "kim", "nerede",
+            "hangi", "var", "yok", "merhaba", "selam", "günaydın", "gunaydin", "iyi",
+            "gunler", "günler", "aksamlar", "akşamlar", "tesekkur", "teşekkür", "ederim",
+            "ederiz", "lütfen", "lutfen", "istiyorum", "istiyoruz", "hakkında", "hakkinda",
+            "yardım", "yardim", "destek", "bilgi", "almak", "sektör", "sektor"
+        }
+        
+        # Language Detection — Sayfa dili (force_lang) kesin belirleyicidir
+        if force_lang and str(force_lang).strip().lower().startswith("en"):
+            detected_language = "en"
+        elif force_lang and str(force_lang).strip().lower().startswith("tr"):
+            detected_language = "tr"
         else:
+            # Fallback: Eğer force_lang belirtilmemişse sorgu belirteçlerine bak
             tr_chars = len(re.findall(r"[çğıöşüÇĞİÖŞÜ]", query))
-            has_en_clutter = any(w in query.lower() for w in ["we need", "looking for", "hello", "hi", "hey", "can you help", "scheduling", "software"])
-            detected_language = "en" if (has_en_clutter or (not tr_chars and re.search(r"\b(we|need|looking|for|hi|hello|quote|hospital|software|hotel|reservation|scheduling|our|tournament|esports|streaming|backend|chat|with|low-latency)\b", query.lower()))) else "tr"
+            words_in_q = set(re.findall(r"\b[a-zA-ZçğıöşüÇĞİÖŞÜ0-9'-]+\b", query.lower()))
+            en_hits = len(words_in_q & en_markers)
+            tr_hits = len(words_in_q & tr_markers)
+            
+            if tr_chars > 0 and en_hits == 0:
+                detected_language = "tr"
+            elif en_hits > 0 and tr_chars == 0 and tr_hits == 0:
+                detected_language = "en"
+            elif en_hits > (tr_hits + tr_chars):
+                detected_language = "en"
+            elif (tr_hits + tr_chars) > en_hits:
+                detected_language = "tr"
+            else:
+                detected_language = "tr"
+
+        from app.services.lead_capture import try_contact_lead
+
+        lead = try_contact_lead(
+            session=self._session,
+            query=query,
+            session_id=session_id,
+            lang=detected_language,
+            t0=t0,
+        )
+        if lead is not None:
+            return lead
 
         # ── STEP 2+3: Clause-Boundary Negation Removal + Hard OOD Blocklist ──
         # Legal/Real Estate/Finance/Defense/Energy/Food-Hospitality -> HER ZAMAN
@@ -454,34 +680,57 @@ class V2IntentPipeline:
 
         jargon_to_sector = {
             "PACS": "saglik",
+            "HBYS": "saglik",
             "PMS": "turizm",
             "LMS": "egitim",
-            "SIEM": "bilisim"
+            "OBS": "egitim",
+            "SIEM": "bilisim",
         }
 
         # Check if any jargon is in the words and it's not a defense/OOD query
         is_defense = any(w in query.lower() for w in ["defense", "military", "radar", "weapon", "askeri", "savunma"])
         matched_jargon = next((j for j in jargon_to_sector if j in q_words), None)
 
-        if matched_jargon and not is_defense:
+        # B2C tuzak: jargon olsa da B2C niyetiyle soruluyorsa B2B'ye yönlendirme!
+        jargon_b2c_traps = [
+            "şifremi unuttum", "sifremi unuttum", "şifre sıfır", "sifre sifir",
+            "şifremi sıfırla", "sifremi sifirla", "şifremi değiştir", "sifremi degistir",
+            "nasıl girilir", "nasil girilir", "ücret ne kadar", "ucret ne kadar",
+            "fiyatı ne kadar", "fiyati ne kadar", "muayene ücreti", "muayene ucreti",
+            "randevu almak", "randevu al",
+        ]
+        is_b2c_trap = any(trap in query.lower() for trap in jargon_b2c_traps)
+
+        if (
+            matched_jargon
+            and not is_defense
+            and not is_b2c_trap
+            and not _has_definition_pattern(query)
+        ):
             sector = jargon_to_sector[matched_jargon]
             if sector not in negated_sectors_normalized:
-                # Session state güncelleme (K1 layer'ında)
                 self.set_aktif_sektor(session_id, sector)
-                # Debug (kaldırıldı)
+                sub = f"{sector}.general"
+                redirect_url = resolve_redirect_url(sector, sub, "SUCCESS")
                 return V2PipelineResult(
-                query=query,
-                retrieval=[],
-                sector=sector,
-                sub_intent=f"{sector}.general",
-                confidence_score=0.99,
-                status="SUCCESS",
-                layer="rule",
-                latency_ms=(time.perf_counter() - t0) * 1000,
-                detected_language="en" if any(ord(c) < 128 for c in query) else "tr",
-                processed_intent=matched_jargon,
-                preprocessed_query=query,
-            )
+                    query=query,
+                    retrieval=[],
+                    sector=sector,
+                    sub_intent=sub,
+                    confidence_score=0.99,
+                    status="SUCCESS",
+                    layer="rule",
+                    latency_ms=(time.perf_counter() - t0) * 1000,
+                    response_message=resolve_response_message(
+                        sector, sub, "SUCCESS",
+                        redirect_url=redirect_url,
+                        lang=detected_language,
+                    ),
+                    redirect_url=redirect_url,
+                    detected_language=detected_language,
+                    processed_intent=matched_jargon,
+                    preprocessed_query=query,
+                )
 
         # Inference Preprocessing (TR & EN Noise Removal)
         clean_rewritten = re.sub(r"Negated_Sector_Keyword:\w+", "", rewritten_query, flags=re.IGNORECASE)
@@ -509,34 +758,69 @@ class V2IntentPipeline:
             ml_query = query
         processed_intent = ml_query
 
+        # 🟢 Katman 0: Kurumsal bilgi (terim sözlüğü + tanım kalıbı) 🟢
+        k0_match = try_k0_corporate_info(query, reply_lang=detected_language)
+        if k0_match is not None:
+            cevap = k0_match.get("cevap") or ""
+            kurl = k0_match.get("kaynak_url") or ""
+            return V2PipelineResult(
+                query=query,
+                retrieval=[],
+                sector="ood",
+                sub_intent="corporate_info.general",
+                confidence_score=1.0,
+                status="INFO",
+                latency_ms=(time.perf_counter() - t0) * 1000,
+                response_message=cevap,
+                redirect_url=kurl,
+                layer="k0",
+                detected_language=detected_language,
+                processed_intent=processed_intent,
+                preprocessed_query=ml_query,
+            )
+
         # ── Katman 1: Rule-based fast-path (chitchat/gibberish/abuse) ────────
-        fast = self._fast_path_result(query, t0)
+        fast = self._fast_path_result(query, t0, lang=detected_language)
         if fast is not None:
             fast.detected_language = detected_language
             fast.processed_intent = processed_intent
             return fast
 
+        # ── Katman 1.6: OOD Fast-Reject guardrail (B2C/chit-chat) ────────────
+        # NOT: Bu kontrol K1 regex'ten ÖNCE çalışmalı; aksi hâlde "otel gecelik fiyatı"
+        # gibi B2C sorgular K1 turizm guardrail'ine takılıp SUCCESS döner.
+        ood = self._ood_reject_result(routed_query, t0)
+        if ood is not None:
+            ood.detected_language = detected_language
+            ood.processed_intent = processed_intent
+            return ood
+
         # Determine if K1 Sector Guardrail should be bypassed due to complexity
-        word_count = len(query.split())
-        has_negation = any(w in query.lower() for w in ["değil", "degil", "hariç", "haric", "istemiyoruz", "istemiyorum", "not", "without", "except", "vazgeç", "vazgec", "boşver", "bosver"])
-        has_conjunction = any(w in query.lower() for w in [" ama ", " fakat ", " lakin ", " ancak ", " but ", " although "])
-        bypass_k1_sector = word_count > 6 or has_negation or has_conjunction
+        word_count = len(routed_query.split())
+        has_negation = any(w in routed_query.lower() for w in ["değil", "degil", "hariç", "haric", "istemiyoruz", "istemiyorum", "not", "without", "except", "vazgeç", "vazgec", "boşver", "bosver"])
+        has_conjunction = any(w in routed_query.lower() for w in [" ama ", " fakat ", " lakin ", " ancak ", " but ", " although "])
+        
+        has_definition = _has_definition_pattern(routed_query)
+        term_key_for_k1 = _detect_term_key(_fold(routed_query))
+        is_brand_term = bool(term_key_for_k1 and term_key_for_k1 in TERM_ONLY_KEYS)
+
+        # Check active clause for negations (e.g. "Sağlık değil bilişim...")
+        eval_query = extract_active_clause(routed_query) if has_negation else routed_query
+
+        bypass_k1_sector = (
+            has_conjunction
+            or has_definition
+            or is_brand_term
+        )
 
         # ── Katman 1.5: K1 Regex sektör guardrail (confidence=1.00) ──────────
         if not bypass_k1_sector:
-            k1 = self._k1_regex_result(query, t0)
+            k1 = self._k1_regex_result(eval_query, t0, lang=detected_language)
             if k1 is not None:
                 k1.detected_language = detected_language
                 k1.processed_intent = processed_intent
                 self.set_aktif_sektor(session_id, k1.sector)
                 return k1
-
-        # ── Katman 1.6: OOD Fast-Reject guardrail (B2C/chit-chat) ────────────
-        ood = self._ood_reject_result(query, t0)
-        if ood is not None:
-            ood.detected_language = detected_language
-            ood.processed_intent = processed_intent
-            return ood
 
         configure_torch_threads(4)
         stages: dict[str, float] = {"rule_ms": 0.0, "k1_regex_ms": 0.0, "ood_reject_ms": 0.0}
@@ -546,56 +830,183 @@ class V2IntentPipeline:
         qvec = self._embed_query(ml_query)
         stages["embed_ms"] = (time.perf_counter() - t) * 1000
 
+        # ── High-Priority Corporate Search ──
+        term_key = _detect_term_key(_fold(query))
+        kurumsal_hits: list[VectorCandidate] = []
+
+        is_form_or_link_query = bool(
+            re.search(r"\b(form|formu|formun|formunu|link|linki|linkini|url|doldur|doldurmak|katıl|katil|bağlantı|baglanti)\b", query, re.IGNORECASE)
+        )
+        skip_corporate = bool(
+            is_form_or_link_query
+            or (
+                term_key
+                and term_key not in TERM_ONLY_KEYS
+                and (
+                    _has_strong_service_signal(query)
+                    or _has_strong_service_signal(routed_query)
+                )
+            )
+        )
+
+        if term_key and not skip_corporate:
+            kurumsal_hits = self._fetch_kurumsal_hits_hybrid(ml_query)
+            kh = pick_kurumsal_hit_for_lang(kurumsal_hits, detected_language)
+            if kh is not None:
+                kh_score = float(kh.score)
+                if kh_score >= 0.55:
+                    meta = kh.record_meta or {}
+                    cevap = (meta.get("cevap") or "").strip()
+                    if not cevap and kh.text_content:
+                        cevap = kh.text_content
+                    if cevap:
+                        total_ms = (time.perf_counter() - t0) * 1000
+                        return V2PipelineResult(
+                            query=query,
+                            retrieval=kurumsal_hits,
+                            sector="ood",
+                            sub_intent="corporate_info.general",
+                            confidence_score=kh_score,
+                            status="INFO",
+                            layer="ml",
+                            latency_ms=total_ms,
+                            detected_language=detected_language,
+                            processed_intent=processed_intent,
+                            response_message=sanitize_corporate_cevap(cevap),
+                            redirect_url=_resolve_kaynak_url(
+                                meta.get("kaynak_url"), term_key=term_key
+                            ),
+                            preprocessed_query=ml_query,
+                        )
+
         t = time.perf_counter()
         store = self._ensure_store()
+        retrieve_k = max(50, self.top_k * 10)
 
-        if hasattr(store, "backend") and store.backend == "npz":
-            from app.services.embedder import get_embedder
-            from app.db.vector_store import VectorCandidate
+        # Retrieve QAs directly from PostgreSQL (qa_embeddings)
+        from app.db.database import get_db, QaEmbedding, Intent
+        
+        db_session = next(get_db())
+        try:
+            distance_col = QaEmbedding.embedding.cosine_distance(qvec).label("distance")
+            results = (
+                db_session.query(QaEmbedding, Intent, distance_col)
+                .join(Intent, QaEmbedding.intent_id == Intent.id)
+                .filter(Intent.is_active.is_(True))
+                .order_by(distance_col)
+                .limit(retrieve_k)
+                .all()
+            )
+            
+            hits_raw = []
+            for qa, intent, dist in results:
+                class FakeHit:
+                    idx = qa.id
+                    score = max(0.0, 1.0 - float(dist))
+                    text = qa.question
+                    intent_code = (intent.intent_code or "").strip().lower()
+                    metadata = {
+                        "id": qa.id,
+                        "source_id": f"qa_{qa.id}",
+                        "cevap": qa.answer,
+                        "kaynak_url": intent.url,
+                        "intent_code": intent_code,
+                        "beklenen_sektor": intent_code.split("_")[0] if "_" in intent_code else (intent_code.split(".")[0] if "." in intent_code else intent_code),
+                        "kayit_tipi": "sohbet" if intent_code in SOHBET_INTENT_CODES else "qa",
+                    }
+                hits_raw.append(FakeHit())
+        except Exception as e:
+            print(f"[PipelineService] DB Query failed: {e}")
+            hits_raw = []
+        finally:
+            db_session.close()
 
-            emb = get_embedder()
-            hits_raw = emb.find_top_k_hybrid(ml_query, k=self.top_k, alpha=0.65)
-            stages["retrieve_ms"] = 0.0
+        stages["retrieve_ms"] = (time.perf_counter() - t) * 1000
 
-            hits = []
-            for h in hits_raw:
-                sektor_tr = (h.metadata or {}).get("beklenen_sektor") or ""
-                sec = map_sector(str(sektor_tr))
-                if sec in negated_sectors_normalized:
-                    continue
-                sub = map_sub_intent(sec, h.text) if sec != "ood" else "ood.none"
-                score = float(h.score)
-                hits.append(
-                    VectorCandidate(
-                        id=int(h.idx),
-                        source_id=str((h.metadata or {}).get("id") or h.idx),
-                        sector=sec,
-                        sub_intent=sub,
-                        text_content=h.text,
-                        distance=round(max(0.0, 1.0 - score), 6),
-                        score=round(score, 6),
-                    )
+        hits = []
+        for h in hits_raw:
+            meta = dict(h.metadata or {})
+            sektor_tr = meta.get("beklenen_sektor") or ""
+            sec = map_sector(str(sektor_tr))
+            if sec in negated_sectors_normalized:
+                continue
+            sub = map_sub_intent(sec, h.text) if sec != "ood" else "ood.none"
+            score = float(h.score)
+            hits.append(
+                VectorCandidate(
+                    id=int(h.idx),
+                    source_id=str(meta.get("id") or meta.get("source_id") or h.idx),
+                    sector=sec,
+                    sub_intent=sub,
+                    text_content=h.text,
+                    distance=round(max(0.0, 1.0 - score), 6),
+                    score=round(score, 6),
+                    record_meta=meta,
                 )
-        else:
-            # Fallback to standard store.search for test mocks
-            hits = store.search(qvec, top_k=self.top_k)[: self.top_k]
-            hits = [h for h in hits if h.sector not in negated_sectors_normalized]
-            stages["retrieve_ms"] = (time.perf_counter() - t) * 1000
+            )
+        hits = hits[: self.top_k]
 
         top_candidates = _build_top_candidates(hits)
 
+        sohbet_hit = next(
+            (
+                h
+                for h in hits
+                if ((h.record_meta or {}).get("intent_code") or "").strip().lower()
+                in SOHBET_INTENT_CODES
+                and ((h.record_meta or {}).get("lang") or "tr").strip().lower().startswith(detected_language)
+            ),
+            None,
+        )
+        sohbet_kind = None
+        if is_greeting:
+            sohbet_kind = "greeting"
+        elif is_thanks:
+            sohbet_kind = "thanks"
+        elif sohbet_hit is not None and float(sohbet_hit.score) >= 0.85:
+            sohbet_kind = ((sohbet_hit.record_meta or {}).get("intent_code") or "greeting").strip().lower()
+            if sohbet_kind == "identity":
+                sohbet_kind = "greeting"
+        if sohbet_kind in ("greeting", "thanks"):
+            cevap = ""
+            if detected_language == "en":
+                cevap = sohbet_cevap(query, "en", sohbet_kind)
+            elif sohbet_hit is not None and ((sohbet_hit.record_meta or {}).get("lang") or "tr").strip().lower().startswith(detected_language):
+                cevap = ((sohbet_hit.record_meta or {}).get("cevap") or "").strip()
+            if not cevap:
+                cevap = sohbet_cevap(query, detected_language, sohbet_kind)
+            if cevap:
+                return V2PipelineResult(
+                    query=query,
+                    retrieval=hits,
+                    sector="ood",
+                    sub_intent=f"chitchat.{sohbet_kind}",
+                    confidence_score=float(sohbet_hit.score) if sohbet_hit is not None else 1.0,
+                    status="SUCCESS",
+                    latency_ms=(time.perf_counter() - t0) * 1000,
+                    response_message=cevap,
+                    redirect_url="",
+                    top_candidates=top_candidates,
+                    stages_ms=stages,
+                    layer="ml",
+                    detected_language=detected_language,
+                    processed_intent=processed_intent,
+                    negated_sectors=negated_sectors_normalized,
+                    preprocessed_query=ml_query,
+                )
+
         # ── K2 Top-K Karar Parametreleri ────
         K2_TOP_K = 5
-        K2_MIN_SIM = 0.50
-        K2_VOTE_THRESHOLD = 0.65
-        K2_MARGIN = 0.05
-        K2_HIGH_CONFIDENCE = 0.80
+        K2_MIN_SIM = 0.62
+        K2_VOTE_THRESHOLD = 0.70
+        K2_MARGIN = 0.08
+        K2_HIGH_CONFIDENCE = 0.85
 
         # ── Karar Ağacı: evaluate Top-K results ────
         if not hits:
             sector, sub, conf, status = "ood", "ood.none", 0.0, "OOD"
             redirect_url = ""
-            response_message = MSG_OOD_GATE
+            response_message = _ood_gate_msg(detected_language)
             s1 = 0.0
         else:
             s1 = float(hits[0].score) if hits else 0.0
@@ -606,7 +1017,7 @@ class V2IntentPipeline:
                 if "/" in sec: sec = sec.split("/")[0]
                 if "." in sec: sec = sec.split(".")[0]
                 sec = sec.strip().lower()
-                if sec not in ("saglik", "turizm", "egitim", "bilisim", "eglence", "ood"):
+                if sec not in ("saglik", "turizm", "egitim", "bilisim", "eglence", "ood", PG_SECTOR_INFO, "info"):
                     sec = map_sector(str(sec))
                 if "/" in sec: sec = sec.split("/")[0]
                 if "." in sec: sec = sec.split(".")[0]
@@ -618,7 +1029,7 @@ class V2IntentPipeline:
             if not valid_hits:
                 sector, sub, conf, status = "ood", "ood.none", float(hits[0].score) if hits else 0.0, "OOD"
                 redirect_url = ""
-                response_message = MSG_OOD_GATE
+                response_message = _ood_gate_msg(detected_language)
                 s1 = float(hits[0].score) if hits else 0.0
             else:
                 best = valid_hits[0]
@@ -648,7 +1059,7 @@ class V2IntentPipeline:
                     else:
                         sector, sub, conf, status = "ood", "ood.none", s1, "OOD"
                         redirect_url = ""
-                        response_message = MSG_OOD_GATE
+                        response_message = _ood_gate_msg(detected_language)
                 else:
                     # Yol B — Konsensüs ataması (Top-K Oylama)
                     sector_scores = {}
@@ -678,17 +1089,34 @@ class V2IntentPipeline:
                         second_sec = sorted_sectors[1]
                         margin = top_stats["avg_sim"] - sector_scores[second_sec]["avg_sim"]
                         
-                    if top_sec != "ood" and top_stats["count"] >= 2 and margin >= K2_MARGIN:
-                        # Dinamik eşik: Eğlence sektörü için İngilizce kelime geçiyorsa esnet.
-                        effective_threshold = K2_VOTE_THRESHOLD
-                        if top_sec == "eglence":
-                            eglence_en_pattern = re.compile(r"\b(esports|streaming|gaming|game|video|chat|tournament|broadcast)\b", re.IGNORECASE)
-                            if eglence_en_pattern.search(query):
-                                effective_threshold = 0.60
-
+                    if top_sec != "ood":
+                        is_consensus = top_stats["count"] >= 2 and margin >= K2_MARGIN
+                        is_strong_single = top_stats["count"] == 1 and top_stats["avg_sim"] >= 0.82 and margin >= K2_MARGIN
+                        
                         is_safe = False
-                        if top_stats["avg_sim"] >= effective_threshold:
-                            is_safe = True
+                        if is_consensus or is_strong_single:
+                            # Dinamik eşik: Eğlence sektörü için İngilizce kelime geçiyorsa esnet.
+                            effective_threshold = K2_VOTE_THRESHOLD
+                            if top_sec == "eglence":
+                                eglence_en_pattern = re.compile(r"\b(esports|streaming|gaming|game|video|chat|tournament|broadcast)\b", re.IGNORECASE)
+                                if eglence_en_pattern.search(query):
+                                    effective_threshold = 0.60
+    
+                            if top_stats["avg_sim"] >= effective_threshold:
+                                is_safe = True
+
+                            # Safe-Fail Guardrail: Sektör anahtar kelimesi içermeyen sorguların
+                            # düşük benzerlikle sektöre atanmasını engelle (örn. "pazara gittim")
+                            has_sec_kw = bool(
+                                match_strict_sector(query)
+                                or match_strict_sector(routed_query)
+                                or match_any_sector(query)
+                                or match_any_sector(routed_query)
+                                or _has_strong_service_signal(query)
+                            )
+                            if not has_sec_kw and top_stats["avg_sim"] < 0.82:
+                                is_safe = False
+
                             # Safe-Fail Strict Guardrail for bilisim
                             if top_sec == "bilisim":
                                 explicit_b2b_pattern = re.compile(
@@ -712,13 +1140,13 @@ class V2IntentPipeline:
                         else:
                             sector, sub, conf, status = "ood", "ood.none", top_stats["avg_sim"], "OOD"
                             redirect_url = ""
-                            response_message = MSG_OOD_GATE
+                            response_message = _ood_gate_msg(detected_language)
                     else:
                         # Yol C — Hiçbiri sağlanmazsa
                         sector, sub, conf, status = "ood", "ood.none", s1, "OOD"
                         _trace_decision(f"K2_YolC initial_ood s1={s1:.4f}")
                         redirect_url = ""
-                        response_message = MSG_OOD_GATE
+                        response_message = _ood_gate_msg(detected_language)
 
         # Özel kural: oteller kelimesi geçiyorsa turizm olarak kabul et (retrieval hatası düzeltmesi)
         # Sadece session context yoksa çalıştır (ilk tur sorguları için)
@@ -726,37 +1154,66 @@ class V2IntentPipeline:
         self_subject_keywords = ["yazılımcıyız", "yazılım firması", "bilişim şirketi", "teknoloji şirketi", "yazılım geliştiriyoruz", "yazılım çözüm"]
         is_self_subject = any(keyword in query.lower() for keyword in self_subject_keywords)
         if ("oteller" in query.lower() or "otel" in query.lower()) and not aktif_sektor and not is_self_subject:
-            sector = "turizm"
-            sub = "turizm.general"
-            conf = 0.95
-            status = "SUCCESS"
-            redirect_url = resolve_redirect_url(sector, sub, status)
-            response_message = resolve_response_message(
-                sector, sub, status, redirect_url=redirect_url, lang=detected_language
-            )
-            # Session state güncelleme (sonraki sorgular için)
-            self.set_aktif_sektor(session_id, sector)
-            total_ms = (time.perf_counter() - t0) * 1000
-            return V2PipelineResult(
-                query=query,
-                retrieval=hits,
-                sector=sector,
-                sub_intent=sub,
-                confidence_score=conf,
-                status=status,
-                latency_ms=total_ms,
-                response_message=response_message,
-                redirect_url=redirect_url,
-                top_candidates=top_candidates,
-                stages_ms=stages,
-                layer="ml",
-                detected_language=detected_language,
-                processed_intent=processed_intent,
-                negated_sectors=negated_sectors_normalized,
-                preprocessed_query=ml_query,
-            )
+            if not (self._is_standalone_generic(query) and not prior_aktif_sektor):
+                sector = "turizm"
+                sub = "turizm.general"
+                conf = 0.95
+                status = "SUCCESS"
+                redirect_url = resolve_redirect_url(sector, sub, status)
+                response_message = resolve_response_message(
+                    sector, sub, status, redirect_url=redirect_url, lang=detected_language
+                )
+                self.set_aktif_sektor(session_id, sector)
+                total_ms = (time.perf_counter() - t0) * 1000
+                return V2PipelineResult(
+                    query=query,
+                    retrieval=hits,
+                    sector=sector,
+                    sub_intent=sub,
+                    confidence_score=conf,
+                    status=status,
+                    latency_ms=total_ms,
+                    response_message=response_message,
+                    redirect_url=redirect_url,
+                    top_candidates=top_candidates,
+                    stages_ms=stages,
+                    layer="ml",
+                    detected_language=detected_language,
+                    processed_intent=processed_intent,
+                    negated_sectors=negated_sectors_normalized,
+                    preprocessed_query=ml_query,
+                )
 
-        # Session Memory Fallback (Aşama 5)
+        # Kurumsal K2 fallback — hybrid yalnızca bu dar yolda (K2-01 vb.)
+        if status == "OOD" and not _has_strong_service_signal(query):
+            if not kurumsal_hits:
+                kurumsal_hits = self._fetch_kurumsal_hits_hybrid(ml_query)
+            kh = pick_kurumsal_hit_for_lang(kurumsal_hits, detected_language)
+            if kh is not None:
+                kh_score = float(kh.score)
+                # Rastgele sorguların düşük skorla (0.65) kurumsal SSS'lere eşleşmesini önle
+                is_corp_kw = bool(re.search(
+                    r"\b(allintos|kimsiniz|nesiniz|şirket|sirket|kurucu|kuruluş|kurulus|hakkında|hakkinda|vizyon|misyon|kvkk|gizlilik|veri|iletişim|iletisim|adres|ofis|telefon|mail|eposta|e-posta|fiyat|ücret|ucret|paket|maliyet|danışmanlık|danismanlik|ddx|turquality)\b",
+                    query,
+                    re.IGNORECASE,
+                ))
+                effective_corp_threshold = DECISION_THRESHOLD if is_corp_kw else 0.85
+                if kh_score >= effective_corp_threshold:
+                    meta = kh.record_meta or {}
+                    cevap = (meta.get("cevap") or "").strip()
+                    if not cevap and kh.text_content:
+                        cevap = meta.get("cevap") or ""
+                    if cevap:
+                        sector, sub, conf, status = "ood", "corporate_info.general", kh_score, "INFO"
+                        response_message = sanitize_corporate_cevap(cevap)
+                        raw_kurl = meta.get("kaynak_url")
+                        if meta.get("beklenen_sektor") in ("greeting", "thanks"):
+                            redirect_url = ""
+                        else:
+                            redirect_url = _resolve_kaynak_url(raw_kurl, term_key=term_key)
+                        
+                        _trace_decision(f"K2_Kurumsal score={kh_score:.4f}")
+
         if sector == "ood" and aktif_sektor and self._is_generic_followup(query):
             sector = aktif_sektor
             sub = f"{aktif_sektor}.general"
@@ -767,48 +1224,54 @@ class V2IntentPipeline:
             response_message = resolve_response_message(
                 sector, sub, status, redirect_url=redirect_url, lang=detected_language
             )
-        elif sector != "ood" and sector != "belirsiz":
+        elif sector != "ood" and sector != "belirsiz" and status != "INFO":
             self.set_aktif_sektor(session_id, sector)
-            # Debug (kaldırıldı)
-        elif sector == "ood" and not aktif_sektor and session_id and hits and s1 >= 0.45:
-            # İlk tur sorguları için düşük skorlu sektör kabul et (session context varsa)
-            # Ancak sorgu sector kelimesi içeriyorsa (F kategorisi traps), kabul etme
-            trap_keywords = ["iş ortaklığı", "ofisimiz var", "personel arıyoruz", "beklemek istemediğimiz", "çalışma ortamı", "hayat eğitimi", "ofisler açmayı", "iş ortamı", "etkinlik organizasyonuna", "iletişimi güçlendirmek", "sağlıksız gıda", "eğitimsiz personel", "bilişim gibi hızlı büyüyen"]
-            is_trap = any(keyword in query.lower() for keyword in trap_keywords)
-            if not is_trap:
-                first_sector = hits[0].sector if hits else "ood"
-                if first_sector != "ood":
-                    sector = first_sector
-                    sub = f"{first_sector}.general"
-                    conf = s1
-                    status = "SUCCESS"
-                    _trace_decision(f"Fallback_769 s1={s1:.4f} first_sector={first_sector}")
-                    redirect_url = resolve_redirect_url(sector, sub, status)
-                    response_message = resolve_response_message(
-                        sector, sub, status, redirect_url=redirect_url, lang=detected_language
+        elif sector == "ood" and not aktif_sektor and session_id and hits and not standalone_generic:
+            # Düşük skorlu ilk-tur sektör tahmini kapatıldı: yanlış sektör basmamak için OOD.
+            pass
+
+        if standalone_generic and status != "INFO":
+            sector, sub, conf, status = "ood", "ood.none", 0.0, "OOD"
+            redirect_url = ""
+            response_message = MSG_OOD_GATE
+
+        # Kurumsal INFO / sektör SUCCESS: dataset/DB cevabı.
+        # Admin Q&A whose intent is not one of the 5 service sectors lands as
+        # OOD even on ~1.0 cosine (exact question text). Use the stored answer.
+        if hits:
+            matching_hit = None
+            for h in hits:
+                h_meta = h.record_meta or {}
+                h_lang = (h_meta.get("lang") or "tr").strip().lower()
+                if h_lang.startswith(detected_language):
+                    matching_hit = h
+                    break
+            best_hit = matching_hit or hits[0]
+            meta = best_hit.record_meta or {}
+            db_cevap = (meta.get("cevap") or "").strip()
+            hit_intent = str(meta.get("intent_code") or "").strip()
+            h_lang = (meta.get("lang") or "tr").strip().lower()
+            if status in ("INFO", "SUCCESS") and db_cevap and h_lang.startswith(detected_language):
+                response_message = db_cevap
+                if hit_intent:
+                    sub = hit_intent
+                    processed_intent = hit_intent
+                if not redirect_url and meta.get("kaynak_url"):
+                    redirect_url = _resolve_kaynak_url(meta.get("kaynak_url"))
+            elif status == "OOD":
+                knowledge = _knowledge_qa_hit(hits, detected_language)
+                if knowledge is not None:
+                    kh, cevap, kmeta = knowledge
+                    status = "INFO"
+                    conf = float(kh.score)
+                    matched_intent = str(kmeta.get("intent_code") or "").strip()
+                    sub = matched_intent or sub
+                    processed_intent = matched_intent or processed_intent
+                    response_message = cevap
+                    redirect_url = _resolve_kaynak_url(kmeta.get("kaynak_url"))
+                    _trace_decision(
+                        f"QA_knowledge intent={matched_intent} s={conf:.4f}"
                     )
-                    self.set_aktif_sektor(session_id, sector)
-        elif sector == "ood" and not aktif_sektor and session_id and hits and s1 >= 0.40:
-            # İlk tur sorguları için daha düşük threshold (session context varsa)
-            # Ancak sorgu sector kelimesi içeriyorsa (F kategorisi traps), kabul etme
-            trap_keywords = ["iş ortaklığı", "ofisimiz var", "personel arıyoruz", "beklemek istemediğimiz", "çalışma ortamı", "hayat eğitimi", "ofisler açmayı", "iş ortamı", "etkinlik organizasyonuna", "iletişimi güçlendirmek", "sağlıksız gıda", "eğitimsiz personel", "bilişim gibi hızlı büyüyen"]
-            is_trap = any(keyword in query.lower() for keyword in trap_keywords)
-            if not is_trap:
-                first_sector = hits[0].sector if hits else "ood"
-                # Özel kural: oteller kelimesi geçiyorsa turizm olarak kabul et
-                if "oteller" in query.lower() or "otel" in query.lower():
-                    first_sector = "turizm"
-                if first_sector != "ood":
-                    sector = first_sector
-                    sub = f"{first_sector}.general"
-                    conf = s1
-                    status = "SUCCESS"
-                    _trace_decision(f"Fallback_786 s1={s1:.4f} first_sector={first_sector}")
-                    redirect_url = resolve_redirect_url(sector, sub, status)
-                    response_message = resolve_response_message(
-                        sector, sub, status, redirect_url=redirect_url, lang=detected_language
-                    )
-                    self.set_aktif_sektor(session_id, sector)
 
         total_ms = (time.perf_counter() - t0) * 1000
         return V2PipelineResult(

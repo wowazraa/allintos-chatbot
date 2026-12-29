@@ -112,18 +112,22 @@
 
     let backendUrl = 'http://127.0.0.1:8082';
     const scriptEl = getWidgetScriptElement();
-    if (scriptEl && scriptEl.src) {
+    const configuredBase = (scriptEl?.dataset?.apiBaseUrl || '').trim().replace(/\/$/, '');
+    const configuredLooksInternal = /:\/\/chatbot(?::|\/|$)/i.test(configuredBase);
+    if (configuredBase && !configuredLooksInternal) {
+        backendUrl = configuredBase;
+    } else if (scriptEl && scriptEl.src) {
         try {
             backendUrl = new URL(scriptEl.src).origin;
         } catch (e) {
             console.error('URL parse hatası', e);
         }
     }
-    const API_URL = backendUrl + '/api/chat';
+    const API_URL = backendUrl.replace(/\/$/, '') + '/api/chat';
 
     const link = document.createElement('link');
     link.rel = 'stylesheet';
-    link.href = backendUrl + '/demo/chatbot_widget.css';
+    link.href = backendUrl.replace(/\/$/, '') + '/chatbot_widget.css?v=20260907v1';
     document.head.appendChild(link);
 
     function buildWidgetHTML(lang) {
@@ -222,6 +226,19 @@
 
     function initWidget() {
         if (document.getElementById('ag-chatbot-container')) return;
+
+        // Prevent FOUC (Flash of Unstyled Content) while external CSS loads
+        if (!document.getElementById('ag-chatbot-fouc-style')) {
+            const foucStyle = document.createElement('style');
+            foucStyle.id = 'ag-chatbot-fouc-style';
+            // Use :where() for 0 specificity, so the external CSS easily overrides this if needed
+            foucStyle.textContent = `
+                :where(#ag-chatbot-container) { position: fixed; bottom: 24px; left: 24px; z-index: 999999; }
+                :where(#ag-chatbot-window) { opacity: 0; visibility: hidden; transform: scale(0.8); pointer-events: none; }
+                :where(#ag-chatbot-toggle) { opacity: 0; visibility: hidden; }
+            `;
+            document.head.insertBefore(foucStyle, document.head.firstChild);
+        }
 
         let currentLang = resolveLanguage();
 
@@ -399,15 +416,14 @@
                 .replace(/https?:\/\/\S+/gi, '')
                 .replace(/\s*İlgili forma buradan ulaşabilirsiniz\s*:?\s*$/i, '')
                 .replace(/\s*(buradan ulaşabilirsiniz|devam etmek için|you can proceed here|you may be redirected to)\s*:?\s*$/i, '')
-                .replace(/\s{2,}/g, ' ')
                 .replace(/\s+([.,;:])\s*/g, '$1 ')
                 .trim();
         }
 
-        function addMessage(messageText, isUser = false, url = null, options = {}) {
+        function renderSingleMessage(text, isUser = false, url = null, options = {}) {
             const { skipPersist = false, ts = null } = options;
             const t = translations[currentLang] || translations.tr;
-            const displayText = isUser ? messageText : cleanBotReplyText(messageText);
+            const displayText = isUser ? text : cleanBotReplyText(text);
             const msgDiv = document.createElement('div');
             msgDiv.className = `ag-message ${isUser ? 'ag-message-user' : 'ag-message-bot'}`;
 
@@ -444,6 +460,19 @@
                 });
                 touchActivity();
             }
+        }
+
+        function addMessage(messageText, isUser = false, url = null, options = {}) {
+            if (!isUser && typeof messageText === 'string' && (messageText.includes('\n---\n') || messageText.includes(' --- '))) {
+                const sep = messageText.includes('\n---\n') ? '\n---\n' : ' --- ';
+                const parts = messageText.split(sep);
+                renderSingleMessage(parts[0].trim(), false, url, options);
+                setTimeout(() => {
+                    renderSingleMessage(parts[1].trim(), false, null, options);
+                }, 350);
+                return;
+            }
+            renderSingleMessage(messageText, isUser, url, options);
         }
 
         async function handleSend() {
@@ -490,7 +519,22 @@
                 }
 
                 typingIndicator.classList.remove('ag-active');
-                addMessage(data.reply || t.errorGeneric, false, data.url);
+                
+                // Peş peşe iki ayrı mesaj desteği
+                if (data.replies && Array.isArray(data.replies) && data.replies.length > 1) {
+                    addMessage(data.replies[0], false, data.url);
+                    setTimeout(() => {
+                        addMessage(data.replies[1], false, null);
+                    }, 400);
+                } else if (data.reply && data.reply.includes('\n---\n')) {
+                    const parts = data.reply.split('\n---\n');
+                    addMessage(parts[0].trim(), false, data.url);
+                    setTimeout(() => {
+                        addMessage(parts[1].trim(), false, null);
+                    }, 400);
+                } else {
+                    addMessage(data.reply || t.errorGeneric, false, data.url);
+                }
             } catch (error) {
                 console.error('Chatbot Error:', error);
                 typingIndicator.classList.remove('ag-active');

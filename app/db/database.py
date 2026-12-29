@@ -16,7 +16,40 @@ configure_windows_pg_dll()
 DATABASE_URL = get_database_url()
 
 engine = create_engine(DATABASE_URL, echo=False, future=True)
+
+from sqlalchemy import event
+@event.listens_for(engine, "connect")
+def register_pgvector(dbapi_connection, connection_record):
+    try:
+        from pgvector.psycopg2 import register_vector
+        register_vector(dbapi_connection)
+    except Exception:
+        pass
+
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+
+# Sinem's Project DB Session Factory
+from app.db.allintos_db import get_allintos_write_url
+allintos_url = get_allintos_write_url()
+if allintos_url:
+    allintos_engine = create_engine(allintos_url, echo=False, future=True)
+    @event.listens_for(allintos_engine, "connect")
+    def register_pgvector_allintos(dbapi_connection, connection_record):
+        try:
+            from pgvector.psycopg2 import register_vector
+            register_vector(dbapi_connection)
+        except Exception:
+            pass
+    AllintosSessionLocal = sessionmaker(bind=allintos_engine, autoflush=False, autocommit=False, future=True)
+else:
+    AllintosSessionLocal = SessionLocal
+
+def get_allintos_db():
+    db = AllintosSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
 
 def _detect_pgvector() -> bool:
@@ -85,6 +118,20 @@ def get_db():
         db.close()
 
 
+def get_chat_db():
+    """Oturum/sohbet — Allintos veya yerel DB (ALLINTOS_CHAT_DB)."""
+    from app.core.config import use_allintos_chat_db
+
+    if use_allintos_chat_db() and allintos_url:
+        db = AllintosSessionLocal()
+    else:
+        db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
 __all__ = [
     "EMBEDDING_DIM",
     "USE_PGVECTOR",
@@ -101,4 +148,6 @@ __all__ = [
     "SessionLocal",
     "engine",
     "get_db",
+    "get_allintos_db",
+    "get_chat_db",
 ]

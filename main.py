@@ -21,11 +21,11 @@ from fastapi.exception_handlers import (
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api import admin_qa, chat, conversations, health
+from app.api import admin_intents, admin_qa, chat, conversations, health
 
 app = FastAPI(
     title="Chatbot Bilgi Merkezi — Chat API",
@@ -61,11 +61,39 @@ async def unhandled_error(request: Request, exc: Exception):
     )
 
 
+@app.on_event("startup")
+def on_startup():
+    print("Pre-loading BGEEmbedder and warming up ML pipeline...", flush=True)
+    try:
+        from app.api.chat import _get_bot
+        from app.services.embedder import get_embedder
+
+        embedder = get_embedder()
+        # Modeli ve PyTorch çıkarım grafiğini RAM'e yükleyip ısıt
+        embedder.encode("warmup")
+        
+        # Pipeline ve singleton bot instance'ını ısıt
+        bot = _get_bot()
+        bot.run("warmup query test")
+        print("ML pipeline and BGEEmbedder successfully pre-warmed.", flush=True)
+    except Exception as e:
+        print(f"Failed to preload and warm-up embedder/pipeline: {e}", flush=True)
+    try:
+        from app.services.intent_url_service import refresh_intent_url_cache
+        urls = refresh_intent_url_cache()
+        print(f"Intent URL cache loaded ({len(urls)} intents).", flush=True)
+    except Exception as e:
+        print(f"Intent URL cache preload skipped: {e}", flush=True)
+
+
 API = "/api"
 app.include_router(health.router, prefix=API)
 app.include_router(chat.router, prefix=API)
 app.include_router(conversations.router, prefix=API)
 app.include_router(admin_qa.router, prefix=API)
+app.include_router(admin_intents.router, prefix=API)
+from app.api import internal
+app.include_router(internal.router, prefix="/internal")
 
 
 @app.get("/", tags=["health"])
@@ -74,6 +102,23 @@ def root():
     if index_path.exists():
         return HTMLResponse(content=index_path.read_text(encoding="utf-8"))
     return {"error": "widget_test.html not found"}
+
+
+@app.get("/chatbot_widget.js", include_in_schema=False)
+def chatbot_widget_js():
+    """Allintos CHATBOT_WIDGET_URL uyumu (Sinem base.html)."""
+    path = _ROOT / "static" / "chatbot_widget.js"
+    if not path.is_file():
+        raise StarletteHTTPException(status_code=404, detail="chatbot_widget.js not found")
+    return FileResponse(path, media_type="application/javascript")
+
+
+@app.get("/chatbot_widget.css", include_in_schema=False)
+def chatbot_widget_css():
+    path = _ROOT / "static" / "chatbot_widget.css"
+    if not path.is_file():
+        raise StarletteHTTPException(status_code=404, detail="chatbot_widget.css not found")
+    return FileResponse(path, media_type="text/css")
 
 
 app.mount("/static", StaticFiles(directory=str(_ROOT / "static")), name="static")

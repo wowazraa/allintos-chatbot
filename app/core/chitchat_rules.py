@@ -34,15 +34,16 @@ def to_ascii(text: str) -> str:
 # Yanıt metinleri (redirect_url her zaman "")
 # ---------------------------------------------------------------------------
 MSG_GREETING = (
-    "Merhaba! Size nasıl yardımcı olabilirim? "
-    "Bilişim, Eğitim, Eğlence, Sağlık ve Turizm alanlarında hizmet veriyorum."
+    "Merhaba, hoş geldiniz. Allintos olarak Bilişim, Eğitim, Eğlence, Sağlık ve Turizm alanlarında "
+    "size nasıl yardımcı olabilirim?"
 )
 MSG_IDENTITY = (
-    "Ben sizin yönlendirme asistanınızım! İyiyim, teşekkürler. "
-    "Size hangi sektörde yardımcı olmamı istersiniz?"
+    "Ben Allintos dijital yönlendirme asistanıyım. "
+    "Size Bilişim, Eğitim, Eğlence, Sağlık veya Turizm sektörlerimiz hakkında nasıl yardımcı olabilirim?"
 )
 MSG_THANKS = (
-    "Rica ederim! Başka bir konuda yardıma ihtiyacınız olursa buradayım."
+    "Rica ederiz. Size yardımcı olmaktan memnuniyet duyarız. "
+    "Başka bir konuda yardımcı olabilir miyiz?"
 )
 MSG_GIBBERISH = (
     "Girdinizi anlayamadım. Lütfen Bilişim, Eğitim, Eğlence, Sağlık veya Turizm "
@@ -66,7 +67,7 @@ EN_MSG_IDENTITY = (
     "In which sector would you like me to help you?"
 )
 EN_MSG_THANKS = (
-    "You're welcome! I'm here if you need help with anything else."
+    "You're welcome."
 )
 EN_MSG_GIBBERISH = (
     "I couldn't understand your input. Please ask a question related to IT, Education, Entertainment, Healthcare, or Tourism."
@@ -93,9 +94,18 @@ class FastPathHit:
     confidence_score: float = 1.0
 
 
-# (phrase_tokens, category) — uzun olanlar önce (greedy strip)
 _SOCIAL_PHRASES: list[tuple[tuple[str, ...], str]] = [
     (("selamun", "aleykum"), "greeting"),
+    (("selamin", "aleykum"), "greeting"),
+    (("selamün", "aleyküm"), "greeting"),
+    (("selamın", "aleyküm"), "greeting"),
+    (("selamunaleykum",), "greeting"),
+    (("selamünaleyküm",), "greeting"),
+    (("selamınaleyküm",), "greeting"),
+    (("aleykum", "selam"), "greeting"),
+    (("aleyküm", "selam"), "greeting"),
+    (("aleykumselam",), "greeting"),
+    (("aleykümselam",), "greeting"),
     (("tesekkur", "ederim"), "thanks"),
     (("iyi", "gunler", "dilerim"), "thanks"),
     (("gorusmek", "uzere"), "thanks"),
@@ -104,6 +114,9 @@ _SOCIAL_PHRASES: list[tuple[tuple[str, ...], str]] = [
     (("bay", "bay"), "thanks"),
     (("ne", "haber"), "identity"),
     (("adin", "ne"), "identity"),
+    (("sen", "kimsin", "bir", "insan", "misin", "yoksa", "yapay", "zeka", "mi"), "identity"),
+    (("sen", "kimsin", "bir", "insan", "misiniz", "yoksa", "yapay", "zeka", "mi"), "identity"),
+    (("sen", "kimsin", "insan", "misin", "yoksa", "yapay", "zeka", "mi"), "identity"),
     (("sen", "kimsin"), "identity"),
     (("ne", "yapiyorsun"), "identity"),
     (("bot", "musun"), "identity"),
@@ -124,6 +137,10 @@ _SOCIAL_PHRASES: list[tuple[tuple[str, ...], str]] = [
     (("selam",), "greeting"),
     (("mrb",), "greeting"),
     (("slm",), "greeting"),
+    (("sa",), "greeting"),
+    (("as",), "greeting"),
+    (("sea",), "greeting"),
+    (("ase",), "greeting"),
     (("hey",), "greeting"),
     (("hi",), "greeting"),
     (("hello",), "greeting"),
@@ -143,7 +160,24 @@ _SOCIAL_PHRASES: list[tuple[tuple[str, ...], str]] = [
     (("nasilsin",), "identity"),
     (("kimsiniz",), "identity"),
     (("kimsin",), "identity"),
+    (("insan", "misin"), "identity"),
+    (("insan", "misiniz"), "identity"),
+    (("gercek", "insan", "misin"), "identity"),
+    (("insan", "misin", "yoksa", "yapay", "zeka", "mi"), "identity"),
+    (("insan", "misin", "yoksa", "yapay", "zeka", "misin"), "identity"),
+    (("bir", "insan", "misin", "yoksa", "yapay", "zeka", "mi"), "identity"),
+    (("are", "you", "human"), "identity"),
+    (("are", "you", "a", "robot"), "identity"),
+    (("are", "you", "ai"), "identity"),
+    (("are", "you", "an", "ai"), "identity"),
+    (("who", "are", "you"), "identity"),
+    (("what", "are", "you"), "identity"),
+    (("are", "you", "real"), "identity"),
+    (("are", "you", "human", "or", "ai"), "identity"),
 ]
+
+_SOCIAL_PHRASES = sorted(_SOCIAL_PHRASES, key=lambda x: len(x[0]), reverse=True)
+
 
 # Saf sosyal yığında tolere edilen bağlaç / yoğunlaştırıcı (talep değil)
 _SOCIAL_FILLERS = frozenset(
@@ -169,6 +203,18 @@ _SOCIAL_FILLERS = frozenset(
         "lutfen",
         "rica",
         "ederim",  # yalnız kalırsa (phrase kaçtıysa) sosyal kalıntı
+        "bir",
+        "yoksa",
+        "mi",
+        "misin",
+        "misiniz",
+        "a",
+        "an",
+        "are",
+        "you",
+        "or",
+        "am",
+        "i",
     }
 )
 
@@ -220,7 +266,7 @@ _ABUSE_TERMS = frozenset(
 
 _ONLY_SYMBOLS = re.compile(r"^[\W\d_]+$", re.UNICODE)
 _VOWELS = set("aeiouAEIOU")
-_SA_GREETING = re.compile(r"^sa+$", re.I)
+_SA_GREETING = re.compile(r"^(sa+|as+|sea+|ase+|slm+|mrb+)$", re.I)
 
 
 def _fold(text: str) -> str:

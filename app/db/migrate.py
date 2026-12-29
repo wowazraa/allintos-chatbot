@@ -12,7 +12,7 @@ from app.db.schema import DDL_STATEMENTS, TABLE_NAME
 _PGVECTOR_HINT = (
     "pgvector DB erişilemiyor.\n"
     "  1) Yerel Postgres (5432) ayakta olsun\n"
-    "  2) chatbot_demo/.env -> "
+    "  2) .env -> "
     "postgresql+psycopg2://postgres:postgres@localhost:5432/chatbot_db\n"
     "  3) python -m scripts.setup_local_db\n"
     "  4) python scripts/seed_pgvector.py --truncate\n"

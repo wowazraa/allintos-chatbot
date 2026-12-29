@@ -72,11 +72,11 @@ CREATE TABLE IF NOT EXISTS admin_users (
     username      VARCHAR(100) NOT NULL UNIQUE,
     email         VARCHAR(255) NOT NULL UNIQUE,
     password_hash VARCHAR(255) NOT NULL,
-    role          VARCHAR(20) NOT NULL DEFAULT 'editor',
+    role          VARCHAR(20) NOT NULL DEFAULT 'admin',
     is_active     BOOLEAN NOT NULL DEFAULT true,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT ck_admin_users_role CHECK (role IN ('admin', 'editor'))
+    created_at    TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at    TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT ck_admin_users_role CHECK (role IN ('admin'))
 );
 
 CREATE TABLE IF NOT EXISTS blogs (

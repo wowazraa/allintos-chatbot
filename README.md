@@ -14,7 +14,7 @@ Sistem, kullanıcının girdiği metni **5 temel B2B sektörel kategoriye** (sa�
 - **Aşama 6 (Aktif Öğrenme Günlüğü / Active Learning):** Nihai olarak "belirsiz" (FB) kararı verilen sorgular `app/services/unresolved_logger.py` mekanizması tarafından otomatik olarak loglanır (`logs/unresolved_queries.json`).
 
 ## 2. Güncel Skor Tablosu (North Star Metriği)
-Son regresyon koşusu (`_final_dogrulama.py`): **146 / 165 (~88.5%)**
+Ağustos 2026 sürümünün regresyon koşusu (`_final_dogrulama.py`; güncel sürümle yeniden ölçülmedi): **146 / 165 (~88.5%)**
 
 > Referans skor; dataset veya model küçük varyasyonlarıyla **~145–148** aralığında değişebilir.
 
@@ -34,7 +34,9 @@ chatbot_demo/
 │   │   ├── chat.py         # POST /api/chat
 │   │   ├── health.py
 │   │   ├── conversations.py
-│   │   └── admin_qa.py     # POST /api/admin/add_qa
+│   │   ├── admin_qa.py     # POST /api/admin/add_qa
+│   │   ├── admin_intents.py # Intent yönetimi
+│   │   └── internal.py
 │   ├── core/
 │   │   ├── config.py       # .env + router_config.json
 │   │   ├── intent_contract.py
@@ -44,6 +46,7 @@ chatbot_demo/
 │   ├── db/
 │   │   ├── database.py     # SQLAlchemy engine + ORM
 │   │   ├── vector_store.py # pgvector arama
+│   │   ├── allintos_*.py   # Allintos DB, bilgi ve vektör kaynakları
 │   │   └── ...
 │   ├── models/
 │   │   └── tables.py       # ORM tabloları
@@ -53,6 +56,8 @@ chatbot_demo/
 │   │   ├── fallback_service.py   # OOD / belirsiz yanıtlar
 │   │   ├── session_service.py    # Oturum hafızası + DB persist
 │   │   ├── pipeline_service.py   # V2IntentPipeline orkestratörü
+│   │   ├── k0_corporate_info.py  # Kurumsal bilgi cevapları (K0)
+│   │   ├── lead_capture.py       # Sohbet içinden iletişim talebi toplama
 │   │   ├── index_sync.py         # Incremental NPZ + pgvector (+ Allintos)
 │   │   ├── dataset_ids.py        # max_id: raw + augmented + pg
 │   │   └── embedder.py           # BGE-M3 encode
@@ -60,7 +65,7 @@ chatbot_demo/
 ├── static/                 # Widget (chatbot_widget.js/css)
 ├── scripts/                # build_index, seed, seed_pgvector, setup_local_db, …
 ├── data/                   # Ham + işlenmiş corpus
-├── tests/
+├── Dockerfile
 └── config/router_config.json
 ```
 
@@ -82,9 +87,18 @@ pip install -r requirements.txt
 cp .env.example .env   # DATABASE_URL, ALLINTOS_SITE_URL ve token'ları düzenleyin
 python -m scripts.setup_local_db   # opsiyonel: yerel chatbot_db
 python scripts/seed.py             # intents tablosu + form URL'leri (ALLINTOS_SITE_URL)
+New-Item -ItemType Directory -Force data/processed
+Copy-Item data/raw/chatbot_dataset.json data/processed/chatbot_dataset_augmented.json
 python scripts/build_index.py
 python scripts/seed_pgvector.py --truncate   # Postgres vector_index
 ```
+
+### Docker
+```powershell
+docker build -t allintos-chatbot .
+docker run --env-file .env -p 8082:8082 -v ${PWD}/data/processed:/app/data/processed allintos-chatbot
+```
+İndeks imaja dahil değildir; önce yukarıdaki adımlarla `data/processed` oluşturulmalıdır. Konteyner içinden `localhost` konteynerin kendisidir; `.env` içindeki veritabanı adresini buna göre verin.
 
 ### API Sunucusunu Başlatmak
 ```powershell
@@ -150,13 +164,13 @@ Sektör tespiti **SUCCESS** olduğunda kullanıcı, Allintos sitesindeki dijital
 
 | Katman | Dosya | Rol |
 |--------|-------|-----|
-| Ortam | `.env` → `ALLINTOS_SITE_URL` | Allintos site kök URL (örn. `http://10.20.40.154:5000`) |
+| Ortam | `.env` → `ALLINTOS_SITE_URL` | Allintos site kök URL (örn. `https://site-adresi`) |
 | URL üretimi | `app/core/config.py` → `sector_digital_maturity_url()` | `{base}/dijital-olgunluk?sector_key={health\|tourism\|…}` |
 | Contract | `app/core/intent_contract.py` → `SECTOR_REDIRECT` | Pipeline `redirect_url` (debug/contract çıktısı) |
 | DB | `intents.url` | `POST /api/chat` bu tablodan okur (`_lookup_url`) |
 | Seed | `scripts/seed.py` → `intent_form_urls()` | Intent kayıtlarına güncel form URL'lerini yazar |
 
-Örnek URL: `http://10.20.40.154:5000/dijital-olgunluk?sector_key=health`
+Örnek URL: `https://site-adresi/dijital-olgunluk?sector_key=health`
 
 **Önemli:** `scripts/seed.py` çalıştırılmadan `intents.url` boş kalır → widget'ta **"İlgili Sayfa →"** linki görünmez. Ortam değişkeni değiştikten sonra seed'i yeniden çalıştırın.
 
@@ -212,7 +226,7 @@ POST /api/chat
 
 → {
   "reply": "I've matched your request to the tourism sector.",
-  "url": "http://10.20.40.154:5000/dijital-olgunluk?sector_key=tourism",
+  "url": "https://site-adresi/dijital-olgunluk?sector_key=tourism",
   "session_id": 42
 }
 ```
@@ -250,18 +264,23 @@ Test sayfaları: `static/widget_persist_test_a.html`, `widget_persist_test_b.htm
 | `ADMIN_API_TOKEN` | `POST /api/admin/add_qa` Bearer token |
 | `ALLINTOS_DB_ENABLED` | `true` / `false` — Allintos `qa_embeddings` sync |
 | `ALLINTOS_DB_URL` | Allintos DB (**`allintos`**) bağlantı URL'si |
-| `ALLINTOS_SITE_URL` | Allintos site kök URL — sektör form yönlendirmeleri (`/dijital-olgunluk?sector_key=…`); `seed.py` ve contract ile hizalı |
+| `ALLINTOS_SITE_URL` | Allintos site kök URL — sektör form yönlendirmeleri (`/dijital-olgunluk?sector_key=…`); `localhost` ise linkler göreli yol olarak üretilir |
+| `ALLINTOS_PUBLIC_SITE_URL` | Canlı site adresi; doluysa `ALLINTOS_SITE_URL` yerine kullanılır |
+| `ALLINTOS_RETRIEVAL_MODE` | `local` / `primary` / `shadow` — vektör arama kaynağı |
+| `ALLINTOS_K0_SOURCE` | `local` / `allintos` — kurumsal bilgi kaynağı |
+| `ALLINTOS_CHAT_DB` | `local` / `allintos` — oturum ve mesajların yazıldığı veritabanı |
+| `CONTACT_INBOX_API_URL` | Sohbetten toplanan iletişim taleplerinin gönderildiği adres |
 
 Gerçek şifre ve token'ları repoya commit etmeyin; yalnızca `.env.example` placeholder değerleri kullanın.
 
 ## 8. Veri seti referansı (baseline)
 
-Doğrulanmış regresyon koşusu ile uyumlu corpus boyutları:
+Güncel corpus boyutları (şema 4.4.4):
 
 | Dosya | Kayıt sayısı |
 |---|---|
-| `data/raw/chatbot_dataset.json` | 928 |
-| `data/processed/chatbot_dataset_augmented.json` | 5659 |
+| `data/raw/chatbot_dataset.json` | 3598 |
+| `data/processed/chatbot_dataset_augmented.json` | ham veri setinin kopyası |
 | `embeddings.npz` / pgvector `vector_index` | augmented ile hizalı |
 
 Toplu corpus değişikliğinden sonra tam rebuild (`build_index.py` + `seed_pgvector.py --truncate`) gerekir. Yedek snapshot: `backups/146_baseline_*` (gitignore — yerel).

@@ -23,6 +23,8 @@
     background: #ffffff;
     border: 1px solid rgba(0, 0, 0, 0.08);
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+    opacity: 1;
+    visibility: visible;
     display: grid;
     place-items: center;
     cursor: pointer;
@@ -281,20 +283,41 @@
 }
 
 .ag-message-bot a.ag-link {
-    display: inline-block;
-    margin-top: 10px;
-    padding: 10px 14px;
-    background: #f1f5f9;
-    color: #2f6bed;
-    text-decoration: none;
-    border-radius: 12px;
-    font-weight: 500;
-    font-size: 13px;
-    transition: all 0.2s;
+    align-self: flex-start !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 6px !important;
+    margin-top: 10px !important;
+    padding: 7px 16px !important;
+    width: fit-content !important;
+    max-width: fit-content !important;
+    border: 1px solid #dce5f0 !important;
+    border-radius: 999px !important;
+    background: #f4f8fc !important;
+    color: #2f6bed !important;
+    cursor: pointer !important;
+    font-family: 'Montserrat', system-ui, -apple-system, sans-serif !important;
+    font-size: 13px !important;
+    font-weight: 600 !important;
+    text-decoration: none !important;
+    letter-spacing: normal !important;
+    transition: all 200ms cubic-bezier(0.4, 0, 0.2, 1) !important;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03) !important;
 }
 .ag-message-bot a.ag-link:hover {
-    background: white;
-    box-shadow: 0 2px 6px rgba(47, 107, 237, 0.15);
+    background: #2f6bed !important;
+    color: #ffffff !important;
+    border-color: #2f6bed !important;
+    box-shadow: 0 4px 12px rgba(47, 107, 237, 0.22) !important;
+    transform: translateY(-1px) !important;
+}
+.ag-message-bot a.ag-link:focus-visible {
+    outline: 2px solid #2f6bed !important;
+    outline-offset: 2px !important;
+}
+.ag-message-bot a.ag-link:active {
+    transform: translateY(0) !important;
 }
 
 /* Typing Indicator Container */
@@ -428,25 +451,25 @@
 /* Responsive — floating card on mobile (not full-screen) */
 @media (max-width: 480px) {
     #ag-chatbot-container {
-        left: max(16px, env(safe-area-inset-left, 0px));
-        right: auto;
+        right: max(16px, env(safe-area-inset-right, 0px));
+        left: auto;
         bottom: max(16px, env(safe-area-inset-bottom, 0px));
     }
 
     #ag-chatbot-toggle {
-        left: 0;
-        right: auto;
+        right: 0;
+        left: auto;
     }
 
     #ag-chatbot-window {
-        left: 0;
-        right: auto;
+        right: 0;
+        left: auto;
         bottom: 0;
-        width: min(360px, calc(100vw - 28px));
-        height: min(560px, 82dvh, calc(100dvh - 120px));
-        max-height: min(560px, 82dvh, calc(100dvh - 120px));
+        width: min(380px, calc(100vw - 32px));
+        height: min(600px, 85dvh, calc(100dvh - 100px));
+        max-height: min(600px, 85dvh, calc(100dvh - 100px));
         border-radius: 20px;
-        transform-origin: bottom left;
+        transform-origin: bottom right;
     }
 
     #ag-chatbot-window.ag-open {

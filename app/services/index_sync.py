@@ -15,11 +15,13 @@ import psycopg2
 
 from app.core.config import active_paths, load_dotenv
 from app.core.intent_mapping import (
-    ALLINTOS_INTENT_ID_MAP,
     build_index_meta_entry,
     normalize_pg_sector,
+    resolve_intent_from_record,
     source_id_for_record,
 )
+from app.core.record_types import infer_kayit_tipi_legacy
+from app.db.allintos_db import resolve_intent_id_for_code
 from app.db.vector_store import VectorIndexStore
 from app.services.embedder import BGEEmbedder, reset_embedder
 
@@ -177,10 +179,14 @@ def _sync_allintos(
             if not cevap or not str(cevap).strip():
                 raise ValueError(f"Kayit icin gecerli bir 'cevap' bulunamadi: {rec}")
 
-            sektor = rec["beklenen_sektor"]
+            intent_code = resolve_intent_from_record(rec)
             is_augmented = rec.get("is_augmented", False)
             emb_str = "[" + ",".join(map(str, dense_rows[i].tolist())) + "]"
-            intent_id = ALLINTOS_INTENT_ID_MAP.get(sektor)
+            intent_id = resolve_intent_id_for_code(intent_code)
+            if intent_id is None:
+                raise ValueError(
+                    f"Allintos intents tablosunda intent_code={intent_code!r} icin intent_id bulunamadi."
+                )
 
             cur.execute(
                 """
@@ -249,10 +255,11 @@ def _upsert_pgvector(
     for i, rec in enumerate(records):
         m = new_meta[i]
         raw_sec = str(m.get("beklenen_sektor") or "ood")
+        kayit_tipi = m.get("kayit_tipi") or infer_kayit_tipi_legacy(rec)
         rows.append(
             {
                 "source_id": source_id_for_record(rec),
-                "sector": normalize_pg_sector(raw_sec),
+                "sector": normalize_pg_sector(raw_sec, kayit_tipi=kayit_tipi),
                 "sub_intent": m.get("intent_code", "none"),
                 "text_content": new_texts[i],
                 "embedding": new_dense[i],

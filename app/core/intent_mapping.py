@@ -4,6 +4,16 @@ from __future__ import annotations
 
 import sys
 
+from app.core.record_types import (
+    KAYIT_TIPI_FALLBACK,
+    KAYIT_TIPI_KURUMSAL,
+    KAYIT_TIPI_SOHBET,
+    PG_SECTOR_INFO,
+    SOHBET_INTENT_CODES,
+    infer_kayit_tipi_legacy,
+    is_kurumsal_bilgi,
+)
+
 SEKTOR_TO_INTENT: dict[str, str] = {
     "turizm": "tourism_hotel",
     "saglik": "health_appointment",
@@ -37,21 +47,16 @@ _PG_SECTOR_MAP: dict[str, str] = {
     "hospitality": "turizm",
 }
 
-_VALID_PG_SECTORS = frozenset({"saglik", "turizm", "egitim", "bilisim", "eglence", "ood"})
-
-ALLINTOS_INTENT_ID_MAP: dict[str, int] = {
-    "turizm": 1,
-    "saglik": 2,
-    "egitim": 3,
-    "bilisim": 4,
-    "eglence": 5,
-}
+_VALID_PG_SECTORS = frozenset({"saglik", "turizm", "egitim", "bilisim", "eglence", "ood", PG_SECTOR_INFO})
 
 
 def resolve_intent(raw_sektor: str | None) -> str:
     """Ham sektör etiketini DB-uyumlu intent koduna dönüştürür."""
     if not raw_sektor:
         return "ood"
+
+    if "kurumsal" in raw_sektor.lower() or raw_sektor.startswith("corporate_"):
+        return "corporate_info"
 
     normalized = _SEKTOR_NORMALIZE.get(raw_sektor.strip(), raw_sektor.strip())
     intent = SEKTOR_TO_INTENT.get(normalized)
@@ -67,8 +72,34 @@ def resolve_intent(raw_sektor: str | None) -> str:
     return intent
 
 
-def normalize_pg_sector(raw_sektor: str | None) -> str:
+def resolve_intent_from_record(rec: dict) -> str:
+    """Kayıt tipine göre intent kodu — kurumsal / sohbet / OOD ayrı kod."""
+    kayit_tipi = rec.get("kayit_tipi") or infer_kayit_tipi_legacy(rec)
+    if kayit_tipi == KAYIT_TIPI_KURUMSAL or is_kurumsal_bilgi({**rec, "kayit_tipi": kayit_tipi}):
+        return "corporate_info"
+    if kayit_tipi == KAYIT_TIPI_SOHBET:
+        code = (rec.get("intent_code") or "greeting").strip().lower()
+        if code == "identity":
+            return "greeting"
+        if code in ("greeting", "thanks"):
+            return code
+        return "greeting"
+    if kayit_tipi == KAYIT_TIPI_FALLBACK:
+        return "ood"
+    existing = (rec.get("intent_code") or "").strip()
+    if existing in SEKTOR_TO_INTENT.values():
+        return existing
+    if existing in SOHBET_INTENT_CODES:
+        return "greeting" if existing == "identity" else existing
+    return resolve_intent(rec.get("beklenen_sektor"))
+
+
+def normalize_pg_sector(raw_sektor: str | None, *, kayit_tipi: str | None = None) -> str:
     """vector_index.sector kolonu için ASCII slug."""
+    if kayit_tipi in (KAYIT_TIPI_KURUMSAL, KAYIT_TIPI_SOHBET) or (
+        kayit_tipi and is_kurumsal_bilgi({"kayit_tipi": kayit_tipi})
+    ):
+        return PG_SECTOR_INFO
     raw = str(raw_sektor or "ood").lower().strip()
     sector = _PG_SECTOR_MAP.get(raw, raw)
     if sector not in _VALID_PG_SECTORS:
@@ -97,20 +128,25 @@ def build_index_meta_entry(rec: dict) -> tuple[str, dict]:
     if not msg:
         raise ValueError(f"Kayıtta mesaj alanı yok: {rec}")
 
-    raw_sektor = rec.get(
-        "beklenen_sektor",
-        rec.get("beklened_sektor", "belirsiz"),
-    )
-    intent_code = resolve_intent(raw_sektor)
+    kayit_tipi = rec.get("kayit_tipi") or infer_kayit_tipi_legacy(rec)
+    raw_sektor = rec.get("beklenen_sektor", rec.get("beklened_sektor", "belirsiz"))
+    if is_kurumsal_bilgi({"kayit_tipi": kayit_tipi}):
+        raw_sektor = ""
+    intent_code = resolve_intent_from_record({**rec, "kayit_tipi": kayit_tipi})
 
     meta = {
         "id": rec.get("id"),
         "source_id": rec.get("source_id"),
-        "beklenen_sektor": raw_sektor,
+        "beklenen_sektor": raw_sektor or "",
         "intent_code": intent_code,
         "beklenen_mod": rec.get("beklenen_mod", rec.get("beklened_mod", "K1")),
         "lang": rec.get("lang", "tr"),
         "zorluk": rec.get("zorluk", ""),
         "varyant": rec.get("varyant", "duz"),
+        "kayit_tipi": kayit_tipi,
+        "konu_etiketi": rec.get("konu_etiketi") or "",
+        "cevap": rec.get("cevap") or "",
+        "kaynak_url": rec.get("kaynak_url") or "",
+        "is_augmented": bool(rec.get("is_augmented")),
     }
     return msg, meta

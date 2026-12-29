@@ -156,7 +156,6 @@ _OOD_RELABEL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bcheck-?in\s+ve\s+oda\s+y[oö]netim\b", re.I),            "turizm"),
     (re.compile(r"\bkonaklama\s+y[oö]netim\b", re.I),                        "turizm"),
     # ── Eğitim ──────────────────────────────────────────────────────────────
-    (re.compile(r"\baskeri\s+personele\b.*\be[gğ]itim\b", re.I),             "egitim"),
     (re.compile(r"\bpros[eé]d[uü]r\s+e[gğ]itimi\b", re.I),                  "egitim"),
     # ── Bilişim ─────────────────────────────────────────────────────────────
     (re.compile(r"\bthird.party\s+platform\s+integration\b", re.I),           "bilisim"),
@@ -236,13 +235,19 @@ def relabel_ood_record(rec: dict[str, Any]) -> dict[str, Any]:
     Tek bir kaydın "ood" etiketini mesaj içeriğine göre doğru sektörle
     değiştirir. Gerçek OOD (selamlama, genel soru vb.) kayıtları değişmez.
 
-    UTF-8 güvenlidir: giriş/çıkış encoding'i değiştirilmez.
+    Kurumsal (BILGI) kayıtlarına dokunulmaz — beklenen_sektor boş kalabilir.
     """
+    konu = str(rec.get("konu_etiketi") or "")
+    if konu.startswith("kurumsal") or rec.get("cevap"):
+        return rec
+
     current = rec.get("beklened_sektor", rec.get("beklenen_sektor", ""))
     if current != "ood":
         return rec  # Zaten doğru etiketli
 
     msg = rec.get("mesaj", "")
+    if re.search(r"\b(askeri|military|nato|savunma\s+sanayi)\b", msg, re.I):
+        return rec
     for pattern, correct_sector in _OOD_RELABEL_PATTERNS:
         if pattern.search(msg):
             corrected = dict(rec)
@@ -424,7 +429,7 @@ def _apply_class_balancing(
         if cap is not None and len(recs_list) > cap:
             sampled = rng.sample(recs_list, cap)
             print(
-                f"  [Dengeleme] '{sektor}': {len(recs_list)} → {len(sampled)} kayıt "
+                f"  [Dengeleme] '{sektor}': {len(recs_list)} -> {len(sampled)} kayit "
                 f"(cap={cap})"
             )
             balanced_augmented.extend(sampled)
@@ -445,6 +450,49 @@ def _load_processed_base() -> list[dict[str, Any]]:
 
 def _is_our_augment(rec: dict[str, Any]) -> bool:
     return rec.get("zorluk") in _OUR_ZORLUKLAR
+
+
+def _merge_corpus_base(
+    raw_base: list[dict[str, Any]],
+    processed_base: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Ham kayitlar isimli ID'lerde her zaman oncelikli; processed yalnizca ek ID'ler."""
+    raw_by_id: dict[str, dict[str, Any]] = {
+        str(r["id"]): dict(r) for r in raw_base if r.get("id") is not None
+    }
+    merged = dict(raw_by_id)
+    for rec in processed_base:
+        rid = rec.get("id")
+        if rid is None:
+            continue
+        key = str(rid)
+        if key not in merged:
+            merged[key] = dict(rec)
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for rec in raw_base:
+        rid = rec.get("id")
+        if rid is None:
+            out.append(dict(rec))
+            continue
+        key = str(rid)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(merged[key])
+
+    for rec in processed_base:
+        rid = rec.get("id")
+        if rid is None:
+            continue
+        key = str(rid)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(merged[key])
+
+    return out
 
 
 def augment_dataset(
@@ -480,7 +528,7 @@ def augment_dataset(
         corrected_processed.append(fixed)
     processed_base = corrected_processed
 
-    corpus_base = processed_base if len(processed_base) >= len(raw_base) else raw_base
+    corpus_base = _merge_corpus_base(raw_base, processed_base)
     next_id = max(_max_numeric_id(corpus_base), _max_numeric_id(raw_base)) + 1
 
     existing_msgs = {

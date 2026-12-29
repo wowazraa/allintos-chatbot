@@ -1,10 +1,20 @@
-fastapi
-uvicorn
-pydantic
-psycopg2-binary
-pgvector
-sqlalchemy
-sentence-transformers
-numpy
-python-dotenv
-requests
+# Chatbot Bilgi Merkezi (FastAPI) Python Bağımlılıkları
+
+# ── Chatbot API (FastAPI) ───────────────────────────────────
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.0.0
+
+# ── PostgreSQL + ORM ────────────────────────────────────────
+sqlalchemy>=2.0.38
+psycopg2-binary>=2.9.10
+pgvector>=0.3.6
+
+# ── Ortam / Güvenlik ────────────────────────────────────────
+python-dotenv>=1.0.1
+
+# ── BGE-M3 Embedding (app/services/embedder.py) ────────────
+numpy>=1.24.0
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.8.0+cpu
+FlagEmbedding>=1.2.0

@@ -21,6 +21,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from pgvector.sqlalchemy import Vector
 
 EMBEDDING_DIM = 1024
 
@@ -62,6 +63,7 @@ class Intent(Base):
     intent_code: Mapped[str] = mapped_column(String(100), nullable=False)
     url: Mapped[str] = mapped_column(String(500), nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -73,14 +75,14 @@ class AdminUser(Base):
     __table_args__ = (
         UniqueConstraint("username", name="uq_admin_users_username"),
         UniqueConstraint("email", name="uq_admin_users_email"),
-        CheckConstraint("role IN ('admin', 'editor')", name="ck_admin_users_role"),
+        CheckConstraint("role IN ('admin')", name="ck_admin_users_role"),
     )
 
     id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
     username: Mapped[str] = mapped_column(String(100), nullable=False)
     email: Mapped[str] = mapped_column(String(255), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    role: Mapped[str] = mapped_column(String(20), nullable=False, default="editor", server_default=text("'editor'"))
+    role: Mapped[str] = mapped_column(String(20), nullable=False, default="admin", server_default=text("'admin'"))
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -197,10 +199,11 @@ class QaEmbedding(Base):
     id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
     question: Mapped[str] = mapped_column(Text, nullable=False)
     answer: Mapped[str] = mapped_column(Text, nullable=False)
+    language: Mapped[str] = mapped_column(String(10), nullable=False, default="tr", server_default=text("'tr'"))
     intent_id: Mapped[int] = mapped_column(ForeignKey("intents.id", ondelete="RESTRICT"), nullable=False)
     is_augmented: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    embedding: Mapped[list[float]] = mapped_column(ARRAY(Float), nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIM), nullable=False)
 
     intent: Mapped["Intent"] = relationship(back_populates="qa_embeddings")
 

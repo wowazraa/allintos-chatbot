@@ -1,27 +1,25 @@
-import json
 import os
-import random
-import re
-from pathlib import Path
-
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-
-from app.services.dataset_ids import compute_next_record_id
-from app.services.index_sync import sync_new_qa_records
+from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select
+from app.db.database import get_allintos_db, Intent, QaEmbedding, EMBEDDING_DIM
+from app.services.embedder import get_embedder
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
-ROOT = Path(__file__).resolve().parents[2]
-DATASET_PATH = ROOT / "data" / "raw" / "chatbot_dataset.json"
-AUGMENTED_DATASET_PATH = ROOT / "data" / "processed" / "chatbot_dataset_augmented.json"
 
-
-class AddQaRequest(BaseModel):
-    query: str
-    answer: str
-    sector: str
-    augment: bool = False
+def _compute_embedding(question: str) -> list[float]:
+    """Real semantic embedding for a QA row, so it's findable by chat
+    retrieval as soon as it's created/edited — not a zero-vector
+    placeholder that never surfaces in similarity search."""
+    try:
+        embedder = get_embedder()
+        vector = embedder.encode_dense([question])[0]
+        return [float(value) for value in vector]
+    except Exception as exc:  # embedding model unavailable — don't block the write
+        print(f"[admin_qa] Embedding computation failed, using zero vector: {exc}")
+        return [0.0] * EMBEDDING_DIM
 
 
 def verify_token(request: Request):
@@ -31,158 +29,251 @@ def verify_token(request: Request):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-SYNONYMS = {
-    "müşteri": ["kullanıcı", "tüketici", "hedef kitle"],
-    "veritabanı": ["veri havuzu", "data merkezi"],
-    "veritabanımız": ["veri sistemimiz", "data yapımız"],
-    "güvenli": ["korumalı", "şifreli", "yüksek güvenlikli"],
-    "bulut": ["cloud", "sanal sunucu"],
-    "altyapı": ["sistem", "mimari", "platform"],
-    "altyapısı": ["sistemi", "mimarisi", "çözümü"],
-    "altyapısını": ["sistemini", "mimarisini"],
-    "kurmak": ["inşa etmek", "geçiş yapmak", "entegre etmek"],
-    "istiyoruz": ["talep etmekteyiz", "ihtiyacımız bulunuyor", "planlıyoruz"],
-    "lazım": ["gerekli", "ihtiyaç duyuyoruz", "şart"],
-    "otel": ["konaklama tesisi", "tatil merkezi"],
-    "rezervasyon": ["yer ayırtma", "booking"],
-    "hasta": ["danışan", "tedavi gören"],
-    "hastane": ["sağlık tesisi", "klinik"],
-    "yazılım": ["uygulama", "otomasyon", "dijital çözüm"],
-    "yazılımı": ["uygulaması", "sistemi"],
-    "eğitim": ["ders", "kurs", "öğrenim"],
-    "öğrenci": ["kursiyer", "katılımcı"],
-    "bilet": ["giriş kartı", "geçiş hakkı"],
-    "konser": ["etkinlik", "canlı performans"],
-    "fiyat": ["ücret", "maliyet", "teklif"],
-    "yardım": ["destek", "danışmanlık"],
-    "merhaba": ["selamlar", "iyi günler"],
-}
-
-TEMPLATES = [
-    "Kurumumuzun dijital dönüşüm süreçlerinde {core} konularında profesyonel bir yaklaşım aramaktayız, süreç nasıl ilerliyor?",
-    "Ekiplerimizin verimliliğini artırmak adına acilen {core} odaklı yeni bir sisteme geçiş yapmayı planlıyoruz.",
-    "Acaba {core} ihtiyaçlarımız için bize ne tür alternatifler sunabilirsiniz, detaylı bir fiyatlandırma alabilir miyim?",
-    "Mevcut işleyişimizi hızlandırmak maksadıyla {core} alanında kalıcı ve güvenilir bir partner arayışındayız.",
-    "Operasyonel maliyetlerimizi düşürmek ve {core} standartlarımızı yükseltmek için acil olarak desteğinize ihtiyacımız var.",
-]
+class CreateQaEmbeddingRequest(BaseModel):
+    question: str
+    answer: str
+    language: str = "tr"
+    intent_id: int
+    is_augmented: bool = False
 
 
-def synonymize(word: str) -> str:
-    w = word.lower()
-    for k, v in SYNONYMS.items():
-        if w == k:
-            return random.choice(v)
-    return word
+class UpdateQaEmbeddingRequest(BaseModel):
+    question: str | None = None
+    answer: str | None = None
+    language: str | None = None
+    intent_id: int | None = None
+    is_augmented: bool | None = None
 
 
-def compute_overlap(text1: str, text2: str) -> float:
-    set1 = set(re.findall(r"\w+", text1.lower()))
-    set2 = set(re.findall(r"\w+", text2.lower()))
-    if not set2:
-        return 0.0
-    return len(set1 & set2) / len(set2)
+@router.get("/qa_embeddings")
+def list_qa_embeddings(
+    request: Request,
+    db: Session = Depends(get_allintos_db),
+    _ = Depends(verify_token),
+):
+    page = int(request.query_params.get("page", 1))
+    page_size = int(request.query_params.get("page_size", 20))
+    intent_id = request.query_params.get("intent_id")
+    is_augmented = request.query_params.get("is_augmented")
+    search = request.query_params.get("search", "").strip()
+    language = request.query_params.get("language")
 
+    filters = []
+    if intent_id:
+        filters.append(QaEmbedding.intent_id == int(intent_id))
+    if is_augmented:
+        filters.append(QaEmbedding.is_augmented == (is_augmented.lower() == "true"))
+    if language:
+        filters.append(QaEmbedding.language == language)
+    if search:
+        pattern = f"%{search}%"
+        filters.append(or_(QaEmbedding.question.ilike(pattern), QaEmbedding.answer.ilike(pattern)))
 
-def generate_variations(text: str, count: int = 3) -> list[str]:
-    stop_words = {
-        "için", "gibi", "ile", "veya", "olmak", "etmek", "yapmak", "neden", "nasıl",
-        "hangi", "göre", "taraf", "daha", "bizim", "bize", "sizin", "size", "olarak",
-    }
-    words = re.findall(r"\w+", text)
-    long_words = [w for w in words if len(w) > 3 and w.lower() not in stop_words]
-
-    variations = []
-    attempts = 0
-    while len(variations) < count and attempts < 20:
-        attempts += 1
-
-        sample_size = min(random.randint(1, 2), len(long_words)) if long_words else 0
-        if sample_size > 0:
-            core_sample = random.sample(long_words, sample_size)
-            transformed_core = " ve ".join([synonymize(w) for w in core_sample])
-        else:
-            transformed_core = synonymize(text.split()[0]) if text else "süreç"
-
-        template = random.choice(TEMPLATES)
-        candidate = template.format(core=transformed_core)
-        candidate = re.sub(r"\s+", " ", candidate).strip()
-
-        if compute_overlap(candidate, text) < 0.50:
-            is_unique = True
-            for v in variations:
-                if compute_overlap(candidate, v) > 0.60:
-                    is_unique = False
-                    break
-            if is_unique:
-                variations.append(candidate)
-
-    return variations
-
-
-@router.post("/add_qa")
-def add_qa(req: AddQaRequest, bg_tasks: BackgroundTasks, _=Depends(verify_token)):
-    with open(DATASET_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    records = data.get("kayitlar", [])
-    aug_records: list[dict] = []
-    if AUGMENTED_DATASET_PATH.exists():
-        with open(AUGMENTED_DATASET_PATH, "r", encoding="utf-8") as f:
-            aug_records = json.load(f).get("kayitlar", [])
-
-    max_id = compute_next_record_id(records, aug_records)
-
-    new_records = []
-    new_records.append({
-        "id": max_id,
-        "kaynak": "admin_panel",
-        "mesaj": req.query,
-        "cevap": req.answer,
-        "is_augmented": False,
-        "beklenen_sektor": req.sector,
-        "beklenen_mod": "K2",
-        "zorluk": "uzun_kurumsal",
-    })
-
-    generated = []
-    if req.augment:
-        vars_list = generate_variations(req.query, count=3)
-        for v in vars_list:
-            max_id += 1
-            new_records.append({
-                "id": max_id,
-                "kaynak": "admin_panel_augmented",
-                "mesaj": v,
-                "cevap": req.answer,
-                "is_augmented": True,
-                "beklenen_sektor": req.sector,
-                "beklenen_mod": "K2",
-                "zorluk": "uzun_kurumsal",
-            })
-            generated.append(v)
-
-    records.extend(new_records)
-    data["kayitlar"] = records
-
-    with open(DATASET_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-    if AUGMENTED_DATASET_PATH.exists():
-        with open(AUGMENTED_DATASET_PATH, "r", encoding="utf-8") as f:
-            aug_data = json.load(f)
-
-        aug_records = aug_data.get("kayitlar", [])
-        aug_records.extend(new_records)
-        aug_data["kayitlar"] = aug_records
-
-        with open(AUGMENTED_DATASET_PATH, "w", encoding="utf-8") as f:
-            json.dump(aug_data, f, ensure_ascii=False, indent=2)
-
-    bg_tasks.add_task(sync_new_qa_records, new_records)
+    total = db.scalar(select(func.count()).select_from(QaEmbedding).where(*filters))
+    rows = db.scalars(
+        select(QaEmbedding)
+        .where(*filters)
+        .order_by(QaEmbedding.created_at.desc(), QaEmbedding.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
 
     return {
-        "status": "success",
-        "message": f"{len(new_records)} kayıt eklendi, index arka planda güncelleniyor.",
-        "original": req.query,
-        "augmented_variations": generated,
+        "data": [
+            {
+                "id": qa.id,
+                "question": qa.question,
+                "answer": qa.answer,
+                "language": qa.language,
+                "intent_id": qa.intent_id,
+                "is_augmented": qa.is_augmented,
+                "created_at": qa.created_at.isoformat() if qa.created_at else None,
+                "updated_at": getattr(qa, "updated_at", None).isoformat() if getattr(qa, "updated_at", None) else None,
+            }
+            for qa in rows
+        ],
+        "meta": {
+            "page": page,
+            "page_size": page_size,
+            "total": int(total or 0),
+            "total_pages": (int(total or 0) + page_size - 1) // page_size,
+        }
     }
+
+
+@router.get("/qa_embeddings/search")
+def search_qa_embeddings(
+    request: Request,
+    db: Session = Depends(get_allintos_db),
+    _ = Depends(verify_token),
+):
+    query_text = request.query_params.get("query", "").strip()
+    if not query_text:
+        return {"data": []}
+
+    try:
+        embedder = get_embedder()
+        qvec = embedder.encode_dense([query_text])[0].tolist()
+        distance_col = QaEmbedding.embedding.cosine_distance(qvec).label("distance")
+        stmt = (
+            select(QaEmbedding, Intent, distance_col)
+            .join(Intent, QaEmbedding.intent_id == Intent.id)
+            .where(QaEmbedding.embedding.is_not(None))
+            .order_by(distance_col)
+            .limit(5)
+        )
+        rows = db.execute(stmt).all()
+        results = []
+        for row in rows:
+            qa = row[0]
+            intent = row[1]
+            dist = row[2]
+            score = max(0.0, 1.0 - float(dist)) if dist is not None else 0.0
+            results.append({
+                "id": qa.id,
+                "question": qa.question,
+                "answer": qa.answer,
+                "intent_code": intent.intent_code,
+                "intentCode": intent.intent_code,
+                "score": score,
+            })
+        return {"data": results}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Arama hatası: {exc}")
+
+
+@router.get("/qa_embeddings/{id}")
+def get_qa_embedding(
+    id: int,
+    db: Session = Depends(get_allintos_db),
+    _ = Depends(verify_token),
+):
+    qa = db.get(QaEmbedding, id)
+    if not qa:
+        raise HTTPException(status_code=404, detail="Soru-cevap kaydı bulunamadı.")
+
+    return {
+        "data": {
+            "id": qa.id,
+            "question": qa.question,
+            "answer": qa.answer,
+            "language": qa.language,
+            "intent_id": qa.intent_id,
+            "is_augmented": qa.is_augmented,
+            "created_at": qa.created_at.isoformat() if qa.created_at else None,
+            "updated_at": getattr(qa, "updated_at", None).isoformat() if getattr(qa, "updated_at", None) else None,
+        },
+        "meta": {}
+    }
+
+
+@router.post("/qa_embeddings")
+def create_qa_embedding(
+    req: CreateQaEmbeddingRequest,
+    db: Session = Depends(get_allintos_db),
+    _ = Depends(verify_token),
+):
+    db_intent = db.get(Intent, req.intent_id)
+    if not db_intent:
+        raise HTTPException(
+            status_code=400,
+            detail={"intent_id": "Belirtilen intent bulunamadı."}
+        )
+
+    new_qa = QaEmbedding(
+        question=req.question,
+        answer=req.answer,
+        language=getattr(req, "language", "tr"),
+        intent_id=req.intent_id,
+        is_augmented=req.is_augmented,
+        embedding=_compute_embedding(req.question),
+    )
+    db.add(new_qa)
+    try:
+        db.commit()
+        db.refresh(new_qa)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Database error: {exc}")
+
+    return {
+        "data": {
+            "id": new_qa.id,
+            "question": new_qa.question,
+            "answer": new_qa.answer,
+            "language": new_qa.language,
+            "intent_id": new_qa.intent_id,
+            "is_augmented": new_qa.is_augmented,
+            "created_at": new_qa.created_at.isoformat() if new_qa.created_at else None,
+        },
+        "meta": {}
+    }
+
+
+@router.put("/qa_embeddings/{id}")
+@router.patch("/qa_embeddings/{id}")
+def update_qa_embedding(
+    id: int,
+    req: UpdateQaEmbeddingRequest,
+    db: Session = Depends(get_allintos_db),
+    _ = Depends(verify_token),
+):
+    qa = db.get(QaEmbedding, id)
+    if not qa:
+        raise HTTPException(status_code=404, detail="Soru-cevap kaydı bulunamadı.")
+
+    if req.intent_id is not None:
+        intent = db.get(Intent, req.intent_id)
+        if not intent:
+            raise HTTPException(
+                status_code=400,
+                detail={"intent_id": "Belirtilen niyet bulunamadı."}
+            )
+        qa.intent_id = req.intent_id
+
+    if req.question is not None and req.question != qa.question:
+        qa.question = req.question
+        qa.embedding = _compute_embedding(req.question)
+    if req.answer is not None:
+        qa.answer = req.answer
+    if req.is_augmented is not None:
+        qa.is_augmented = req.is_augmented
+
+    try:
+        db.commit()
+        db.refresh(qa)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Database error: {exc}")
+
+    return {
+        "data": {
+            "id": qa.id,
+            "question": qa.question,
+            "answer": qa.answer,
+            "intent_id": qa.intent_id,
+            "is_augmented": qa.is_augmented,
+            "created_at": qa.created_at.isoformat() if qa.created_at else None,
+        },
+        "meta": {}
+    }
+
+
+@router.delete("/qa_embeddings/{id}")
+def delete_qa_embedding(
+    id: int,
+    db: Session = Depends(get_allintos_db),
+    _ = Depends(verify_token),
+):
+    qa = db.get(QaEmbedding, id)
+    if not qa:
+        raise HTTPException(status_code=404, detail="Soru-cevap kaydı bulunamadı.")
+
+    db.delete(qa)
+    try:
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Database error: {exc}")
+
+    return {"status": "success", "message": "Soru-cevap kaydı başarıyla silindi."}

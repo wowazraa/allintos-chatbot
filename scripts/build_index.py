@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.services.embedder import BGEEmbedder
-from app.core.intent_mapping import resolve_intent
+from app.core.intent_mapping import build_index_meta_entry
 
 RAW_FILE = ROOT / "data" / "raw" / "chatbot_dataset.json"
 PROCESSED_FILE = ROOT / "data" / "processed" / "chatbot_dataset_augmented.json"
@@ -65,52 +65,17 @@ def build(use_raw: bool = False, batch_size: int = 64) -> None:
     # Metin ve metadata ayır
     texts: list[str] = []
     meta:  list[dict] = []
-
-    msg_fields = ("mesaj", "message", "text", "input")
-
-    # Intent kodu istatistiği (tanılama için)
     intent_counter: dict[str, int] = {}
-    unknown_sektors: set[str] = set()
 
     for rec in records:
-        msg = ""
-        for f in msg_fields:
-            if f in rec and isinstance(rec[f], str):
-                msg = rec[f]
-                break
-        if not msg:
+        try:
+            msg, entry = build_index_meta_entry(rec)
+        except ValueError:
             continue
-
-        # Ham sektör etiketini al — her iki olası typo'yu da destekle
-        raw_sektor = rec.get(
-            "beklenen_sektor",
-            rec.get("beklened_sektor", "belirsiz"),  # typo koruması
-        )
-
-        # ----------------------------------------------------------------
-        # KRİTİK: Ham Türkçe etiket → DB-uyumlu intent kodu dönüşümü
-        # Bu adım olmadan downstream migration null üretir.
-        # ----------------------------------------------------------------
-        intent_code = resolve_intent(raw_sektor)
-
-        if intent_code == "ood" and raw_sektor not in ("ood", "belirsiz", None, ""):
-            unknown_sektors.add(raw_sektor)
-
+        intent_code = entry["intent_code"]
         intent_counter[intent_code] = intent_counter.get(intent_code, 0) + 1
-
         texts.append(msg)
-        meta.append({
-            "id":              rec.get("id"),
-            "source_id":       rec.get("source_id"),
-            # Orijinal ham etiket (hata ayıklama için saklanır)
-            "beklenen_sektor": raw_sektor,
-            # DB-uyumlu intent kodu — downstream migration bu alanı kullanır
-            "intent_code":     intent_code,
-            "beklenen_mod":    rec.get("beklenen_mod",    rec.get("beklened_mod",    "K1")),
-            "lang":            rec.get("lang", "tr"),
-            "zorluk":          rec.get("zorluk", ""),
-            "varyant":         rec.get("varyant", "duz"),
-        })
+        meta.append(entry)
 
     print(f"[+] Embed edilecek: {len(texts)} metin")
     print()
@@ -119,8 +84,6 @@ def build(use_raw: bool = False, batch_size: int = 64) -> None:
     print("--- Intent Kodu Dağılımı ---")
     for code, count in sorted(intent_counter.items(), key=lambda x: -x[1]):
         print(f"  {code:<30} {count:>5}")
-    if unknown_sektors:
-        print(f"\n  [UYARI] Eşlenemeyen sektörler: {sorted(unknown_sektors)}")
     print()
 
     embedder = BGEEmbedder()

@@ -164,44 +164,30 @@ _SECTOR_TR: dict[str, str] = {
 SECTOR_RESPONSE: dict[str, dict[str, str]] = {
     "saglik": {
         "redirect_url": sector_digital_maturity_url("saglik"),
-        "response_message": (
-            "Sağlık hizmetleri ve randevu işlemleriniz için "
-            "ilgili sayfaya yönlendiriliyorsunuz..."
-        ),
+        "response_message": "Sağlık teknolojileri ve dijital dönüşüm süreçleriniz için sizi Sağlık Dijital Olgunluk Değerlendirmesine yönlendiriyorum.",
     },
     "turizm": {
         "redirect_url": sector_digital_maturity_url("turizm"),
-        "response_message": (
-            "Turizm ve konaklama işlemleriniz için "
-            "ilgili sayfaya yönlendiriliyorsunuz..."
-        ),
+        "response_message": "Otel otomasyonu ve rezervasyon sistemleriniz için sizi Turizm Dijital Olgunluk Değerlendirmesine yönlendiriyorum.",
     },
     "egitim": {
         "redirect_url": sector_digital_maturity_url("egitim"),
-        "response_message": (
-            "Eğitim ve öğrenci işlemleriniz için "
-            "ilgili sayfaya yönlendiriliyorsunuz..."
-        ),
+        "response_message": "Eğitim teknolojileri ve öğrenim platformlarınız için sizi Eğitim Dijital Olgunluk Değerlendirmesine yönlendiriyorum.",
     },
     "bilisim": {
         "redirect_url": sector_digital_maturity_url("bilisim"),
-        "response_message": (
-            "Bilişim ve yazılım süreçleriniz için "
-            "ilgili sayfaya yönlendiriliyorsunuz..."
-        ),
+        "response_message": "Yazılım, bulut ve bilişim altyapı çözümleriniz için sizi Bilişim Dijital Olgunluk Değerlendirmesine yönlendiriyorum.",
     },
     "eglence": {
         "redirect_url": sector_digital_maturity_url("eglence"),
-        "response_message": (
-            "Eğlence ve medya hizmetleriniz için "
-            "ilgili sayfaya yönlendiriliyorsunuz..."
-        ),
+        "response_message": "Medya, dijital içerik ve etkinlik teknolojileriniz için sizi Eğlence Dijital Olgunluk Değerlendirmesine yönlendiriyorum.",
     },
     "ood": {
         "redirect_url": "",
         "response_message": (
-            "Bu konuda size doğrudan yardımcı olamıyorum. "
-            "Size Bilişim, Eğitim, Eğlence, Sağlık veya Turizm alanlarında hizmet verebilirim."
+            "Bu konuda size doğrudan yardımcı olamıyorum. Allintos olarak "
+            "Bilişim, Eğitim, Eğlence, Sağlık ve Turizm sektörlerinde dijital olgunluk analizi, "
+            "TÜBİTAK/KOSGEB hibeleri ve E-Turquality teşvik süreçlerinde profesyonel danışmanlık sunuyoruz."
         ),
     },
 }
@@ -211,7 +197,7 @@ _UNCERTAIN_MSG = (
     "Size Bilişim, Eğitim, Eğlence, Sağlık veya Turizm alanlarında hizmet verebilirim."
 )
 
-_UNCERTAIN_FLOOR = 0.45
+_UNCERTAIN_FLOOR = 0.70
 
 
 def map_sector(sektor_tr: str) -> str:
@@ -244,19 +230,16 @@ def map_status(resp: ChatbotResponse, sector: str, confidence: float) -> str:
     mod = (resp.mod or "").upper()
     if sector != "ood" and mod in ("K1", "K2", "HAFIZA"):
         return "SUCCESS"
-    if mod == "FB" and confidence >= float(DECISION_THRESHOLD):
-        return "UNCERTAIN"
-    if mod == "FB" and _UNCERTAIN_FLOOR <= confidence < float(DECISION_THRESHOLD):
-        return "UNCERTAIN"
+    if mod == "FB":
+        return "OOD"
     return "OOD"
 
 
 def resolve_redirect_url(sector: str, sub_intent: str, status: str) -> str:
-    """Sektör → /health|/tourism|/defense|/education (yalnızca SUCCESS)."""
-    if status != "SUCCESS" or sector == "ood":
-        return ""
-    cfg = SECTOR_RESPONSE.get(sector) or {}
-    return cfg.get("redirect_url") or SECTOR_REDIRECT.get(sector, "")
+    """Sektör yönlendirme URL'si — Allintos intents tablosundan."""
+    from app.services.intent_url_service import resolve_intent_url
+
+    return resolve_intent_url(sector, status) or ""
 
 
 def resolve_response_message(
@@ -274,12 +257,12 @@ def resolve_response_message(
         # Override for bilingual
         if lang == "en":
             en_msg = {
-                "saglik": "You are being redirected to the relevant page for healthcare and appointment services...",
-                "turizm": "You are being redirected to the relevant page for tourism and accommodation services...",
-                "egitim": "You are being redirected to the relevant page for education and student services...",
-                "bilisim": "You are being redirected to the relevant page for IT and software processes...",
-                "eglence": "You are being redirected to the relevant page for entertainment and event services...",
-                "ood": "This topic seems to be outside our current scope."
+                "saglik": "Routing you to the Healthcare Digital Maturity Assessment to analyze your organizational readiness.",
+                "turizm": "Routing you to the Tourism Digital Maturity Assessment to score your digital capabilities.",
+                "egitim": "Routing you to the Education Digital Maturity Assessment to measure your digital learning readiness.",
+                "bilisim": "Routing you to the IT Digital Maturity Assessment to benchmark your tech stack.",
+                "eglence": "Routing you to the Entertainment Digital Maturity Assessment to evaluate your media technology posture.",
+                "ood": "I am unable to assist with this specific topic directly. We provide digital transformation consulting across IT, Education, Entertainment, Healthcare, and Tourism.",
             }.get(sector)
             
             if en_msg:

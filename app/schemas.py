@@ -75,14 +75,14 @@ class AdminUserCreate(BaseModel):
     username: str = Field(..., max_length=100)
     email: str = Field(..., max_length=255)
     password: str = Field(..., min_length=6)
-    role: Literal["admin", "editor"] = "editor"
+    role: Literal["admin"] = "admin"
     is_active: bool = True
 
 
 class AdminUserUpdate(BaseModel):
     email: str | None = Field(None, max_length=255)
     password: str | None = Field(None, min_length=6)
-    role: Literal["admin", "editor"] | None = None
+    role: Literal["admin"] | None = None
     is_active: bool | None = None
 
 
@@ -314,8 +314,9 @@ class ChatTurnResponse(BaseModel):
     """DB zorunluları: bot cevabı + intents.url + sessions.id."""
 
     reply: str
-    url: str | None
+    url: str | None = None
     session_id: int
+    replies: list[str] = Field(default_factory=list)
 
 
 class AdminLoginRequest(BaseModel):

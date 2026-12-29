@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from typing import Any, Protocol, Sequence
 
 import numpy as np
@@ -21,122 +20,6 @@ class VectorSearchStore(Protocol):
         top_k: int = 3,
         sector: str | None = None,
     ) -> list[VectorCandidate]: ...
-
-
-class QaEmbeddingDbStore:
-    backend = "database"
-
-    def __init__(self) -> None:
-        from app.db.database import SessionLocal
-        self.SessionLocal = SessionLocal
-
-    def search(
-        self,
-        query_embedding: Sequence[float] | np.ndarray,
-        *,
-        top_k: int = 3,
-        sector: str | None = None,
-    ) -> list[VectorCandidate]:
-        db = self.SessionLocal()
-        try:
-            from app.db.database import QaEmbedding, Intent, USE_PGVECTOR
-            from app.core.intent_contract import map_sub_intent
-            from sqlalchemy import text
-
-            # Maps intent_code to sector_key (standardized)
-            intent_to_sector = {
-                "health_appointment": "saglik",
-                "tourism_hotel": "turizm",
-                "education_enrollment": "egitim",
-                "bilisim_integration": "bilisim",
-                "eglence_streaming": "eglence",
-                "sector_form_request": "ood"
-            }
-
-            # Maps sector_key to intent_codes
-            sector_to_intents = {
-                "saglik": ["health_appointment"],
-                "turizm": ["tourism_hotel"],
-                "egitim": ["education_enrollment"],
-                "bilisim": ["bilisim_integration"],
-                "eglence": ["eglence_streaming"],
-                "ood": ["sector_form_request"]
-            }
-
-            if USE_PGVECTOR:
-                # pgvector direct cosine distance
-                lit = "[" + ",".join(str(float(x)) for x in query_embedding) + "]"
-                sql = """
-                    SELECT q.id, q.question, i.intent_code,
-                           (q.embedding <=> CAST(:emb AS vector)) AS distance
-                    FROM qa_embeddings q
-                    JOIN intents i ON q.intent_id = i.id
-                """
-                params = {"emb": lit, "k": int(top_k)}
-                if sector:
-                    allowed_intents = sector_to_intents.get(sector, [])
-                    if allowed_intents:
-                        sql += " WHERE i.intent_code IN :intents"
-                        params["intents"] = tuple(allowed_intents)
-                sql += " ORDER BY q.embedding <=> CAST(:emb AS vector) LIMIT :k"
-
-                rows = db.execute(text(sql), params).mappings().all()
-
-                results = []
-                for r in rows:
-                    icode = r["intent_code"]
-                    sec = intent_to_sector.get(icode, "ood")
-                    sub = map_sub_intent(sec, r["question"]) if sec != "ood" else "ood.none"
-                    score = float(1.0 - r["distance"])
-                    results.append(
-                        VectorCandidate(
-                            id=r["id"],
-                            source_id=str(r["id"]),
-                            sector=sec,
-                            sub_intent=sub,
-                            text_content=r["question"],
-                            distance=float(r["distance"]),
-                            score=score,
-                        )
-                    )
-                return results
-            else:
-                # Python-based cosine fallback over database rows
-                q = db.query(QaEmbedding).join(Intent)
-                rows = q.all()
-
-                def _cosine_distance(a: Sequence[float], b: Sequence[float]) -> float:
-                    dot = sum(x * y for x, y in zip(a, b))
-                    na = math.sqrt(sum(x * x for x in a)) or 1e-12
-                    nb = math.sqrt(sum(x * x for x in b)) or 1e-12
-                    return 1.0 - (dot / (na * nb))
-
-                candidates = []
-                for r in rows:
-                    icode = r.intent.intent_code
-                    sec = intent_to_sector.get(icode, "ood")
-
-                    if sector and sec != sector:
-                        continue
-
-                    dist = _cosine_distance(query_embedding, list(r.embedding))
-                    sub = map_sub_intent(sec, r.question) if sec != "ood" else "ood.none"
-                    candidates.append(
-                        VectorCandidate(
-                            id=r.id,
-                            source_id=str(r.id),
-                            sector=sec,
-                            sub_intent=sub,
-                            text_content=r.question,
-                            distance=dist,
-                            score=1.0 - dist,
-                        )
-                    )
-                candidates.sort(key=lambda c: c.distance)
-                return candidates[:top_k]
-
-        finally:
-            db.close()
 
 
 def probe_pgvector() -> tuple[bool, str]:
@@ -162,17 +45,37 @@ def probe_pgvector() -> tuple[bool, str]:
 
 def open_vector_store(*, prefer_pg: bool = True) -> Any:
     """
-    Tercihen QaEmbeddingDbStore (Veritabanı); bağlanamazsa NpzDenseStore.
-    Uygulama asla çökmez — fallback loglanır.
+    ALLINTOS_RETRIEVAL_MODE=primary → Sinem qa_embeddings (readonly).
+    Aksi halde yerel vector_index; bağlanamazsa NpzDenseStore.
     """
+    from app.core.config import allintos_local_fallback_enabled, get_allintos_retrieval_mode
+
+    mode = get_allintos_retrieval_mode()
+    if mode == "primary":
+        try:
+            from app.db.allintos_vector_store import AllintosQaEmbeddingStore
+
+            store = AllintosQaEmbeddingStore()
+            msg = "Allintos qa_embeddings retrieval (readonly, mode=primary)"
+            logger.info(msg)
+            print(msg, flush=True)
+            return store
+        except Exception as exc:
+            if not allintos_local_fallback_enabled():
+                raise
+            msg = "Allintos retrieval basarisiz, yerel store'a dusuluyor"
+            logger.warning("%s | %s", msg, exc)
+            print(f"{msg}\n  reason: {exc}", flush=True)
+
     if prefer_pg:
         try:
             from app.db.database import engine
-            # Test DB connection
+
             with engine.connect() as conn:
                 conn.exec_driver_sql("SELECT 1")
-            
+
             from app.db.vector_store import VectorIndexStore
+
             store = VectorIndexStore()
             msg = "Connected to database vector store (table: vector_index)"
             logger.info(msg)

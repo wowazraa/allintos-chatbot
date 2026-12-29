@@ -1,6 +1,5 @@
 """Örnek veriyi CLI ile yükle.
 
-  cd chatbot_demo
   python -m scripts.seed_cli
 """
 

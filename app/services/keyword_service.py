@@ -9,6 +9,7 @@ from app.core.k1_guardrails import (
     check_restricted_domain,
     extract_active_clause,
     match_any_sector,
+    match_strict_sector,
 )
 
 
@@ -17,11 +18,11 @@ class KeywordService:
 
     DECISION_THRESHOLD = DECISION_THRESHOLD
 
-    def match_fast_path(self, query: str):
-        return match_fast_path(query)
+    def match_fast_path(self, query: str, lang: str = "tr"):
+        return match_fast_path(query, lang=lang)
 
     def match_sector(self, query: str) -> str | None:
-        return match_any_sector(query)
+        return match_strict_sector(query) or match_any_sector(query)
 
     def check_ood(self, query: str) -> bool:
         return check_ood_reject(query)
